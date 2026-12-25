@@ -594,8 +594,8 @@ class FishingBot:
         if fish_norm is not None:
             self.prev_fish_y = analysis.fish_y
             self.last_fish_seen_time = now
-        elif self.prev_fish_norm is not None and (now - self.last_fish_seen_time) <= 0.18:
-            # Brief occlusion fallback (e.g. fish crossing bar border seam)
+        elif self.prev_fish_norm is not None and (now - self.last_fish_seen_time) <= 0.28:
+            # Brief occlusion fallback (e.g. fish crossing bar border seam or fast dart)
             fish_norm = self.prev_fish_norm
 
         if bar_norm is None or fish_norm is None:
