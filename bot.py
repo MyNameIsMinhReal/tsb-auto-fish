@@ -31,7 +31,14 @@ from vision import (
     direction_to_keys,
     draw_debug_overlay,
 )
-from win_io import HotkeyPoller, InputController, ScreenCapturer, is_roblox_focused
+from win_io import (
+    HotkeyPoller,
+    InputController,
+    ScreenCapturer,
+    find_roblox_window,
+    get_window_client_rect,
+    is_roblox_focused,
+)
 
 # Support both running from Python source and PyInstaller standalone .exe
 APP_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
@@ -39,7 +46,11 @@ CONFIG_PATH = APP_DIR / "config.json"
 
 DEFAULT_CONFIG: dict = {
     "hotkeys": {"toggle_vk": 117, "debug_vk": 118, "stop_vk": 119, "snap_vk": 120},
-    "safety": {"only_when_roblox_focused": True, "show_debug_window": True},
+    "safety": {
+        "only_when_roblox_focused": True,
+        "capture_roblox_only": True,
+        "show_debug_window": True,
+    },
     "fishing": {
         "cast_key": "e",
         "cast_hold_sec": 0.95,
@@ -245,6 +256,16 @@ class FishingBot:
         self.running = False
         self.show_debug = bool(cfg["safety"].get("show_debug_window", True))
         self.only_roblox = bool(cfg["safety"].get("only_when_roblox_focused", True))
+        self.capture_roblox_only = bool(cfg["safety"].get("capture_roblox_only", True))
+        self.roblox_hwnd: Optional[int] = None
+        self._last_hwnd_scan: float = 0.0
+        self._last_roblox_full: Optional[np.ndarray] = None
+        self._window_rect: Tuple[int, int, int, int] = (
+            0,
+            0,
+            self.capturer.screen_w,
+            self.capturer.screen_h,
+        )
 
         # State machine
         self.state = "PAUSED"
@@ -278,10 +299,17 @@ class FishingBot:
         self.fish_vel: float = 0.0
         self.catch_count: int = 0
 
-        # Precompute compact union capture region (2.7x faster BitBlt -> ~50-60 FPS!)
-        sw, sh = self.capturer.screen_w, self.capturer.screen_h
+        # Precompute compact union capture region relative to current viewport size
+        self.screen_size: Tuple[int, int] = (self.capturer.screen_w, self.capturer.screen_h)
+        self.capture_region: Tuple[int, int, int, int] = (0, 0, 1, 1)
+        self.horizon_region: Tuple[int, int, int, int] = (0, 0, 1, 1)
+        self.local_roi: dict[str, float] = {}
+        self._recompute_regions(self.capturer.screen_w, self.capturer.screen_h)
+
+    def _recompute_regions(self, sw: int, sh: int) -> None:
+        """Compute ROI crop boxes for a viewport of size (sw, sh)."""
         self.screen_size = (sw, sh)
-        rcfg = cfg["roi"]
+        rcfg = self.cfg["roi"]
         ux1 = max(
             0,
             int(sw * min(rcfg["bite_x1"], rcfg["track_x1"], rcfg["prompt_x1"], rcfg["present_x1"])),
@@ -301,7 +329,6 @@ class FishingBot:
         uw = max(1, ux2 - ux1)
         uh = max(1, uy2 - uy1)
         self.capture_region = (ux1, uy1, uw, uh)
-        # Wide horizon strip for lake-facing direction detection (grabbed only on-demand!)
         hx1 = max(0, int(sw * 0.05))
         hy1 = max(0, int(sh * 0.30))
         hx2 = min(sw, int(sw * 0.95))
@@ -326,6 +353,42 @@ class FishingBot:
             "present_y2": (sh * rcfg["present_y2"] - uy1) / uh,
         }
 
+    def _ensure_roblox_hwnd(self) -> Optional[int]:
+        now = time.perf_counter()
+        if self.roblox_hwnd is not None and get_window_client_rect(self.roblox_hwnd) is not None:
+            return self.roblox_hwnd
+        if (now - self._last_hwnd_scan) >= 0.5:
+            self.roblox_hwnd = find_roblox_window()
+            self._last_hwnd_scan = now
+        return self.roblox_hwnd
+
+    def _grab_roi_frame(self) -> Optional[np.ndarray]:
+        """Grab the fishing ROI frame (strictly from Roblox window when capture_roblox_only=True)."""
+        if self.capture_roblox_only:
+            hwnd = self._ensure_roblox_hwnd()
+            if hwnd is None:
+                self._last_roblox_full = None
+                return None
+            res = self.capturer.grab_window(hwnd)
+            if res is None:
+                self.roblox_hwnd = None
+                self._last_roblox_full = None
+                return None
+            full_win, win_rect = res
+            self._last_roblox_full = full_win
+            self._window_rect = win_rect
+            _, _, cw, ch = win_rect
+            if (cw, ch) != self.screen_size:
+                self._recompute_regions(cw, ch)
+            ux, uy, uw, uh = self.capture_region
+            return np.ascontiguousarray(full_win[uy : uy + uh, ux : ux + uw])
+
+        self._last_roblox_full = None
+        self._window_rect = (0, 0, self.capturer.screen_w, self.capturer.screen_h)
+        if self.screen_size != (self.capturer.screen_w, self.capturer.screen_h):
+            self._recompute_regions(self.capturer.screen_w, self.capturer.screen_h)
+        return self.capturer.grab(self.capture_region)
+
     @staticmethod
     def _build_recover_steps(direction: str) -> list[str]:
         """Build a zero-net-drift 3x3 probe oriented toward the detected lake direction."""
@@ -348,7 +411,15 @@ class FishingBot:
         now = time.perf_counter()
         if not force and (now - self._last_dir_check) < 0.75:
             return self.lake_dir
-        horizon = self.capturer.grab(self.horizon_region)
+        hx, hy, hw, hh = self.horizon_region
+        if self.capture_roblox_only and self._last_roblox_full is not None:
+            horizon = self._last_roblox_full[hy : hy + hh, hx : hx + hw]
+        elif self.capture_roblox_only:
+            return self.lake_dir
+        else:
+            horizon = self.capturer.grab(self.horizon_region)
+        if horizon.size == 0:
+            return self.lake_dir
         direction, _ = detect_lake_direction(horizon)
         self.lake_dir = direction
         self._last_dir_check = now
@@ -370,21 +441,21 @@ class FishingBot:
         )
 
         # Check whether [E] was visible before stepping forward
-        before_frame = self.capturer.grab(self.capture_region)
+        before_frame = self._grab_roi_frame()
         had_prompt_before = (
-            detect_e_prompt(before_frame, self.local_roi, screen_size=self.screen_size)
+            before_frame is not None
+            and detect_e_prompt(before_frame, self.local_roi, screen_size=self.screen_size)
             is not None
         )
 
-        taken = 0
         for _ in range(steps):
             self.io.press_key(fwd, hold_sec=hold)
-            taken += 1
             time.sleep(settle)
             if verify_e and had_prompt_before:
-                after_frame = self.capturer.grab(self.capture_region)
+                after_frame = self._grab_roi_frame()
                 still_has_e = (
-                    detect_e_prompt(after_frame, self.local_roi, screen_size=self.screen_size)
+                    after_frame is not None
+                    and detect_e_prompt(after_frame, self.local_roi, screen_size=self.screen_size)
                     is not None
                 )
                 if not still_has_e:
@@ -429,11 +500,12 @@ class FishingBot:
                 self.fish_vel = 0.0
 
     def _do_open_present(self, present_box: Box) -> None:
-        """Click the 'OPEN PRESENT' UI button in screen coordinates."""
+        """Click the 'OPEN PRESENT' UI button in screen coordinates (works Windowed & Multi-Monitor)."""
+        wx, wy, _, _ = self._window_rect
         ux, uy, _, _ = self.capture_region
         bx, by, bw, bh = present_box
-        sx = ux + bx + bw // 2
-        sy = uy + by + bh // 2
+        sx = wx + ux + bx + bw // 2
+        sy = wy + uy + by + bh // 2
         self.presents_opened += 1
         print(
             f"[{time.strftime('%H:%M:%S')}] 'OPEN PRESENT' detected -> clicking ({sx}, {sy}) "
@@ -614,13 +686,40 @@ class FishingBot:
                     if not self.show_debug:
                         debug_win.close()
 
-                frame = self.capturer.grab(self.capture_region)
+                frame = self._grab_roi_frame()
+                roi_cfg = self.local_roi
                 bang_box: Optional[Box] = None
                 prompt_box: Optional[Box] = None
                 present_box: Optional[Box] = None
                 analysis: Optional[TrackAnalysis] = None
 
-                focused = (not self.only_roblox) or is_roblox_focused()
+                if frame is None:
+                    self.io.release_all()
+                    if self.show_debug:
+                        placeholder = np.full((360, 640, 3), 24, dtype=np.uint8)
+                        cv2.putText(
+                            placeholder,
+                            "ROBLOX NOT FOUND (or minimized)",
+                            (55, 165),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.9,
+                            (80, 180, 255),
+                            2,
+                        )
+                        cv2.putText(
+                            placeholder,
+                            "Open RobloxPlayerBeta.exe to start detection",
+                            (65, 205),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.65,
+                            (200, 200, 200),
+                            1,
+                        )
+                        debug_win.update(placeholder)
+                    time.sleep(0.15)
+                    continue
+
+                focused = (not self.only_roblox) or is_roblox_focused(self.roblox_hwnd)
 
                 if not self.running:
                     self.io.release_all()

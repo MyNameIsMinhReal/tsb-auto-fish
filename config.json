@@ -7,6 +7,7 @@
   },
   "safety": {
     "only_when_roblox_focused": true,
+    "capture_roblox_only": true,
     "show_debug_window": true
   },
   "fishing": {

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import os
 import time
 from typing import Dict, Optional, Tuple
 
 import numpy as np
+import win32api
 import win32con
 import win32gui
+import win32process
 import win32ui
 
 # Enable Per-Monitor DPI awareness so screen coords match real pixel resolution
@@ -103,16 +106,100 @@ class INPUT(ctypes.Structure):
     ]
 
 
+# PrintWindow flags for capturing strictly a single window (even if overlapped)
+PW_CLIENTONLY = 0x00000001
+PW_RENDERFULLCONTENT = 0x00000002
+
+# Real Roblox client executable names (avoids matching Chrome/Antigravity titles!)
+ROBLOX_PROCESS_NAMES = {
+    "robloxplayerbeta.exe",
+    "robloxplayer.exe",
+    "robloxstudiobeta.exe",
+}
+
+
 def get_screen_size() -> Tuple[int, int]:
     return int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1))
 
 
-def is_roblox_focused() -> bool:
-    hwnd = win32gui.GetForegroundWindow()
+def get_process_basename(hwnd: int) -> str:
+    """Return lowercase executable basename for a window handle, or '' on failure."""
     if not hwnd:
+        return ""
+    try:
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        if not pid:
+            return ""
+        handle = win32api.OpenProcess(win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        try:
+            exe = win32process.GetModuleFileNameEx(handle, 0)
+            return os.path.basename(exe).lower()
+        finally:
+            win32api.CloseHandle(handle)
+    except Exception:
+        return ""
+
+
+def is_roblox_window(hwnd: int) -> bool:
+    """True only for an actual Roblox client process window (not browser tabs)."""
+    if not hwnd or not win32gui.IsWindow(hwnd) or not win32gui.IsWindowVisible(hwnd):
         return False
-    title = win32gui.GetWindowText(hwnd) or ""
-    return "roblox" in title.lower()
+    proc = get_process_basename(hwnd)
+    if proc in ROBLOX_PROCESS_NAMES:
+        return True
+    # Microsoft Store UWP Roblox runs inside ApplicationFrameHost.exe with exact title "Roblox"
+    if proc == "applicationframehost.exe":
+        title = (win32gui.GetWindowText(hwnd) or "").strip().lower()
+        return title == "roblox"
+    return False
+
+
+def get_window_client_rect(hwnd: int) -> Optional[Tuple[int, int, int, int]]:
+    """Return (screen_x, screen_y, width, height) of a window's client area."""
+    if not hwnd or not win32gui.IsWindow(hwnd) or win32gui.IsIconic(hwnd):
+        return None
+    try:
+        left, top, right, bottom = win32gui.GetClientRect(hwnd)
+        cw = right - left
+        ch = bottom - top
+        if cw < 200 or ch < 200:
+            return None
+        sx, sy = win32gui.ClientToScreen(hwnd, (0, 0))
+        return int(sx), int(sy), int(cw), int(ch)
+    except Exception:
+        return None
+
+
+def find_roblox_window() -> Optional[int]:
+    """Find the largest visible non-minimized Roblox client window handle."""
+    candidates: list[Tuple[int, int]] = []
+
+    def _enum_cb(hwnd: int, _: object) -> None:
+        if not is_roblox_window(hwnd):
+            return
+        rect = get_window_client_rect(hwnd)
+        if rect is not None:
+            candidates.append((rect[2] * rect[3], hwnd))
+
+    try:
+        win32gui.EnumWindows(_enum_cb, None)
+    except Exception:
+        return None
+
+    if not candidates:
+        return None
+    candidates.sort(reverse=True)
+    return candidates[0][1]
+
+
+def is_roblox_focused(roblox_hwnd: Optional[int] = None) -> bool:
+    """True only when the active foreground window is the actual Roblox client."""
+    fg = win32gui.GetForegroundWindow()
+    if not fg:
+        return False
+    if roblox_hwnd is not None and win32gui.IsWindow(roblox_hwnd):
+        return fg == roblox_hwnd
+    return is_roblox_window(fg)
 
 
 class ScreenCapturer:
@@ -126,6 +213,10 @@ class ScreenCapturer:
         self._c_dc = self._dc_obj.CreateCompatibleDC()
         self._bmp = None
         self._bmp_size: Tuple[int, int] = (0, 0)
+        # Cached GDI objects for fast zero-churn PrintWindow capture
+        self._win_bmp = None
+        self._win_bmp_size: Tuple[int, int] = (0, 0)
+        self._win_c_dc = None
 
     def _ensure_bitmap(self, w: int, h: int) -> None:
         if self._bmp is not None and self._bmp_size == (w, h):
@@ -155,11 +246,66 @@ class ScreenCapturer:
         img = np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 4))
         return np.ascontiguousarray(img[:, :, :3])
 
+    def _ensure_win_bitmap(self, w: int, h: int) -> None:
+        if self._win_c_dc is None:
+            self._win_c_dc = self._dc_obj.CreateCompatibleDC()
+        if self._win_bmp is not None and self._win_bmp_size == (w, h):
+            return
+        if self._win_bmp is not None:
+            win32gui.DeleteObject(self._win_bmp.GetHandle())
+        bmp = win32ui.CreateBitmap()
+        bmp.CreateCompatibleBitmap(self._dc_obj, w, h)
+        self._win_c_dc.SelectObject(bmp)
+        self._win_bmp = bmp
+        self._win_bmp_size = (w, h)
+
+    def grab_window(
+        self, hwnd: int
+    ) -> Optional[Tuple[np.ndarray, Tuple[int, int, int, int]]]:
+        """Capture strictly one window's client area via PrintWindow (ignores overlapping windows)."""
+        rect = get_window_client_rect(hwnd)
+        if rect is None:
+            return None
+        sx, sy, cw, ch = rect
+
+        try:
+            self._ensure_win_bitmap(cw, ch)
+            ok = user32.PrintWindow(
+                hwnd, self._win_c_dc.GetSafeHdc(), PW_CLIENTONLY | PW_RENDERFULLCONTENT
+            )
+            if ok:
+                raw = self._win_bmp.GetBitmapBits(True)
+                img = np.frombuffer(raw, dtype=np.uint8).reshape((ch, cw, 4))
+                return np.ascontiguousarray(img[:, :, :3]), (sx, sy, cw, ch)
+
+            # Fallback to full-window PrintWindow (flags=2) then crop client area
+            wl, wt, wr, wb = win32gui.GetWindowRect(hwnd)
+            ww, wh = max(1, wr - wl), max(1, wb - wt)
+            self._ensure_win_bitmap(ww, wh)
+            ok2 = user32.PrintWindow(
+                hwnd, self._win_c_dc.GetSafeHdc(), PW_RENDERFULLCONTENT
+            )
+            if not ok2:
+                return None
+            raw = self._win_bmp.GetBitmapBits(True)
+            img = np.frombuffer(raw, dtype=np.uint8).reshape((wh, ww, 4))[:, :, :3]
+            ox = max(0, sx - wl)
+            oy = max(0, sy - wt)
+            return np.ascontiguousarray(img[oy : oy + ch, ox : ox + cw]), (sx, sy, cw, ch)
+        except Exception:
+            return None
+
     def close(self) -> None:
         try:
             if self._bmp is not None:
                 win32gui.DeleteObject(self._bmp.GetHandle())
                 self._bmp = None
+            if self._win_bmp is not None:
+                win32gui.DeleteObject(self._win_bmp.GetHandle())
+                self._win_bmp = None
+            if self._win_c_dc is not None:
+                self._win_c_dc.DeleteDC()
+                self._win_c_dc = None
             self._c_dc.DeleteDC()
             self._dc_obj.DeleteDC()
             win32gui.ReleaseDC(self._hwnd, self._w_dc)
