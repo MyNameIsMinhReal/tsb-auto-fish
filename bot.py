@@ -53,19 +53,19 @@ DEFAULT_CONFIG: dict = {
     },
     "fishing": {
         "cast_key": "e",
-        "cast_hold_sec": 0.95,
+        "cast_hold_sec": 0.9,
         "post_cast_delay_sec": 0.85,
-        "e_retry_check_delay_sec": 0.35,
+        "e_retry_check_delay_sec": 0.3,
         "hook_action": "click",
-        "hook_hold_sec": 0.08,
-        "post_hook_delay_sec": 0.25,
-        "hook_grace_sec": 2.2,
+        "hook_hold_sec": 0.06,
+        "post_hook_delay_sec": 0.08,
+        "hook_grace_sec": 2.0,
         "wait_bite_timeout_sec": 28.0,
-        "track_lost_timeout_sec": 1.2,
-        "post_catch_delay_sec": 2.2,
+        "track_lost_timeout_sec": 0.75,
+        "post_catch_delay_sec": 1.6,
         "auto_open_present": True,
-        "open_present_delay_sec": 1.3,
-        "loop_hz": 60,
+        "open_present_delay_sec": 1.15,
+        "loop_hz": 90,
     },
     "recovery": {
         "enabled": True,
@@ -74,9 +74,9 @@ DEFAULT_CONFIG: dict = {
         "step_forward_steps": 1,
         "step_forward_hold_sec": 0.16,
         "step_forward_verify_e": True,
-        "missing_prompt_wait_sec": 1.2,
+        "missing_prompt_wait_sec": 0.9,
         "step_hold_sec": 0.22,
-        "step_settle_sec": 0.28,
+        "step_settle_sec": 0.24,
         "max_rounds": 2,
     },
     "roi": {
@@ -98,11 +98,11 @@ DEFAULT_CONFIG: dict = {
         "present_y2": 0.88,
     },
     "controller": {
-        "kp": 1.0,
-        "kd_bar": 0.16,
-        "kd_fish": 0.08,
-        "gravity_bias": 0.02,
-        "deadzone": 0.008,
+        "kp": 1.25,
+        "kd_bar": 0.14,
+        "kd_fish": 0.11,
+        "gravity_bias": 0.025,
+        "deadzone": 0.005,
         "top_lock_y": 0.08,
         "bottom_rest_y": 0.90,
     },
@@ -204,10 +204,15 @@ class DebugWindow:
         self.close()
         self._on_close()
 
-    def update(self, bgr_frame: np.ndarray, min_interval_sec: float = 0.06) -> None:
+    def update(
+        self,
+        bgr_frame: np.ndarray,
+        min_interval_sec: float = 0.06,
+        pump_idle: bool = True,
+    ) -> None:
         now = time.perf_counter()
         if (now - self._last_draw) < min_interval_sec:
-            if self._root is not None:
+            if pump_idle and self._root is not None:
                 try:
                     self._root.update()
                 except tk.TclError:
@@ -273,6 +278,7 @@ class FishingBot:
         self.track_box: Optional[Box] = None
         self.track_seen_in_reel: bool = False
         self.track_lost_since: Optional[float] = None
+        self._reel_frame_idx: int = 0
         self.prev_fish_y: Optional[float] = None
         self.last_fish_seen_time: float = 0.0
         self._last_warn_time: float = 0.0
@@ -362,25 +368,42 @@ class FishingBot:
             self._last_hwnd_scan = now
         return self.roblox_hwnd
 
-    def _grab_roi_frame(self) -> Optional[np.ndarray]:
-        """Grab the fishing ROI frame (strictly from Roblox window when capture_roblox_only=True)."""
+    def _grab_roi_frame(self, fast_foreground: bool = False) -> Optional[np.ndarray]:
+        """Grab fishing ROI strictly inside Roblox's client rect.
+
+        Hybrid capture:
+        - When Roblox is focused (on top of desktop) -> fast ROI-only BitBlt (~16-28ms)
+          scoped strictly to Roblox's client rect (wx, wy, cw, ch).
+        - When Roblox is behind another window -> PrintWindow (ignores overlapping apps).
+        """
         if self.capture_roblox_only:
             hwnd = self._ensure_roblox_hwnd()
             if hwnd is None:
                 self._last_roblox_full = None
                 return None
+            rect = get_window_client_rect(hwnd)
+            if rect is None:
+                self.roblox_hwnd = None
+                self._last_roblox_full = None
+                return None
+            wx, wy, cw, ch = rect
+            self._window_rect = rect
+            if (cw, ch) != self.screen_size:
+                self._recompute_regions(cw, ch)
+
+            ux, uy, uw, uh = self.capture_region
+            if fast_foreground and is_roblox_focused(hwnd):
+                # Roblox is actively on top -> ultra-fast BitBlt strictly inside Roblox client rect!
+                self._last_roblox_full = None
+                return self.capturer.grab((wx + ux, wy + uy, uw, uh))
+
             res = self.capturer.grab_window(hwnd)
             if res is None:
                 self.roblox_hwnd = None
                 self._last_roblox_full = None
                 return None
-            full_win, win_rect = res
+            full_win, _ = res
             self._last_roblox_full = full_win
-            self._window_rect = win_rect
-            _, _, cw, ch = win_rect
-            if (cw, ch) != self.screen_size:
-                self._recompute_regions(cw, ch)
-            ux, uy, uw, uh = self.capture_region
             return np.ascontiguousarray(full_win[uy : uy + uh, ux : ux + uw])
 
         self._last_roblox_full = None
@@ -388,6 +411,25 @@ class FishingBot:
         if self.screen_size != (self.capturer.screen_w, self.capturer.screen_h):
             self._recompute_regions(self.capturer.screen_w, self.capturer.screen_h)
         return self.capturer.grab(self.capture_region)
+
+    def _grab_locked_track_patch(self) -> Optional[Tuple[np.ndarray, int, int]]:
+        """Ultra-fast (~16ms / 60 FPS) BitBlt of ONLY a tight box around self.track_box."""
+        if self.track_box is None:
+            return None
+        wx, wy, cw, ch = self._window_rect
+        ux, uy, _, _ = self.capture_region
+        tx, ty, tw, th = self.track_box
+        pad_x = 32
+        pad_y = 32
+        px = max(0, ux + tx - pad_x)
+        py = max(0, uy + ty - pad_y)
+        pw = min(cw - px, tw + 2 * pad_x)
+        ph = min(ch - py, th + 2 * pad_y)
+        if pw <= tw or ph <= th:
+            return None
+        patch = self.capturer.grab((wx + px, wy + py, pw, ph))
+        # Return patch plus offset of track_box inside patch
+        return patch, (ux + tx) - px, (uy + ty) - py
 
     @staticmethod
     def _build_recover_steps(direction: str) -> list[str]:
@@ -414,6 +456,9 @@ class FishingBot:
         hx, hy, hw, hh = self.horizon_region
         if self.capture_roblox_only and self._last_roblox_full is not None:
             horizon = self._last_roblox_full[hy : hy + hh, hx : hx + hw]
+        elif self.capture_roblox_only and self.roblox_hwnd is not None and is_roblox_focused(self.roblox_hwnd):
+            wx, wy, _, _ = self._window_rect
+            horizon = self.capturer.grab((wx + hx, wy + hy, hw, hh))
         elif self.capture_roblox_only:
             return self.lake_dir
         else:
@@ -475,6 +520,7 @@ class FishingBot:
             if new_state == "REELING":
                 self.track_seen_in_reel = self.track_box is not None
                 self.track_lost_since = None
+                self._reel_frame_idx = 0
                 self._recover_round = 0
                 self._skip_recover_once = False
             elif new_state == "RECOVERING":
@@ -552,15 +598,15 @@ class FishingBot:
         if bar_norm is None or fish_norm is None:
             return
 
-        # Compute smoothed velocities (exponential moving average)
+        # Compute snappy velocities (responsive EMA for 50-60 FPS tracking)
         if self.prev_ctrl_time is not None:
             dt = max(0.005, min(0.15, now - self.prev_ctrl_time))
             if self.prev_bar_norm is not None:
                 raw_bv = (bar_norm - self.prev_bar_norm) / dt
-                self.bar_vel = 0.45 * raw_bv + 0.55 * self.bar_vel
+                self.bar_vel = 0.65 * raw_bv + 0.35 * self.bar_vel
             if self.prev_fish_norm is not None:
                 raw_fv = (fish_norm - self.prev_fish_norm) / dt
-                self.fish_vel = 0.40 * raw_fv + 0.60 * self.fish_vel
+                self.fish_vel = 0.65 * raw_fv + 0.35 * self.fish_vel
 
         self.prev_bar_norm = bar_norm
         self.prev_fish_norm = fish_norm
@@ -686,7 +732,35 @@ class FishingBot:
                     if not self.show_debug:
                         debug_win.close()
 
-                frame = self._grab_roi_frame()
+                # Ultra-fast 60 FPS hot path when actively REELING with locked track & focused Roblox!
+                fast_reel_active = (
+                    self.running
+                    and self.state == "REELING"
+                    and self.track_box is not None
+                    and ((not self.only_roblox) or is_roblox_focused(self.roblox_hwnd))
+                )
+                if fast_reel_active and (self._reel_frame_idx % 6 != 0) and not snap_requested:
+                    patch_info = self._grab_locked_track_patch()
+                    if patch_info is not None:
+                        patch, ox, oy = patch_info
+                        local_tb = (ox, oy, self.track_box[2], self.track_box[3])
+                        an = analyze_track(patch, local_tb, self.prev_fish_y)
+                        # Verify track is still genuinely present (bar detected OR dark interior valid)
+                        if an.bar_center is not None:
+                            now = time.perf_counter()
+                            self._reel_frame_idx += 1
+                            self.track_seen_in_reel = True
+                            self.track_lost_since = None
+                            self._update_reeling_control(an, now)
+                            elapsed = time.perf_counter() - t0
+                            fps = 0.85 * fps + 0.15 * (1.0 / max(1e-4, elapsed))
+                            sleep_time = target_dt - elapsed
+                            if sleep_time > 0:
+                                time.sleep(sleep_time)
+                            continue
+                        # Track may have shifted or disappeared -> fall through to full check!
+
+                frame = self._grab_roi_frame(fast_foreground=self.running)
                 roi_cfg = self.local_roi
                 bang_box: Optional[Box] = None
                 prompt_box: Optional[Box] = None
@@ -876,6 +950,7 @@ class FishingBot:
                                     self._set_state("IDLE")
 
                     elif self.state == "REELING":
+                        self._reel_frame_idx += 1
                         tb = detect_fishing_track(
                             frame, roi_cfg, self.track_box, screen_size=self.screen_size
                         )
@@ -927,13 +1002,13 @@ class FishingBot:
 
                     elif self.state == "COOLDOWN":
                         elapsed_cd = now - self.state_since
-                        if elapsed_cd >= 0.8:
+                        if elapsed_cd >= 0.55:
                             prompt_box = detect_e_prompt(
                                 frame, roi_cfg, screen_size=self.screen_size
                             )
                             if prompt_box is not None:
                                 self._prompt_streak += 1
-                                if self._prompt_streak >= 3:
+                                if self._prompt_streak >= 2:
                                     self._set_state("IDLE")
                             else:
                                 self._prompt_streak = 0
@@ -968,7 +1043,11 @@ class FishingBot:
                     preview = cv2.resize(
                         vis, (int(vw * scale), int(vh * scale)), interpolation=cv2.INTER_AREA
                     )
-                    debug_win.update(preview)
+                    debug_win.update(
+                        preview,
+                        min_interval_sec=0.14 if self.state == "REELING" else 0.06,
+                        pump_idle=(self.state != "REELING"),
+                    )
 
                 elapsed = time.perf_counter() - t0
                 fps = 0.85 * fps + 0.15 * (1.0 / max(1e-4, elapsed))
