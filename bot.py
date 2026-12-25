@@ -75,7 +75,7 @@ DEFAULT_CONFIG: dict = {
         "step_forward_steps": 1,
         "step_forward_hold_sec": 0.065,
         "step_forward_verify_e": True,
-        "missing_prompt_wait_sec": 0.9,
+        "missing_prompt_wait_sec": 1.6,
         "step_hold_sec": 0.10,
         "step_settle_sec": 0.35,
         "max_rounds": 2,
@@ -1000,14 +1000,21 @@ class FishingBot:
                                     self._catches_since_nudge += 1
                                     every_n = int(
                                         self.cfg.get("recovery", {}).get(
-                                            "step_forward_every_catches", 2
+                                            "step_forward_every_catches", 3
                                         )
                                     )
                                     if every_n > 0 and self._catches_since_nudge >= every_n:
                                         self._catches_since_nudge = 0
                                         self._pending_forward_nudge = True
+                                    nudge_note = (
+                                        " -> nudge queued"
+                                        if self._pending_forward_nudge
+                                        else f" ({self._catches_since_nudge}/{every_n})"
+                                        if every_n > 0
+                                        else ""
+                                    )
                                     print(
-                                        f"[{time.strftime('%H:%M:%S')}] Reeling ended (cycles={self.catch_count}). Cooldown..."
+                                        f"[{time.strftime('%H:%M:%S')}] Reeling ended (cycles={self.catch_count}{nudge_note}). Cooldown..."
                                     )
                                     self._set_state("COOLDOWN")
 
