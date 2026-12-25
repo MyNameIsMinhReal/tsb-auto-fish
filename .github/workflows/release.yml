@@ -1,0 +1,53 @@
+name: Build Windows Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build standalone EXE
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --console --name TSB-Auto-Fish --hidden-import win32gui --hidden-import win32ui --hidden-import win32con --hidden-import PIL.ImageTk bot.py
+
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release\TSB-Auto-Fish | Out-Null
+          Copy-Item dist\TSB-Auto-Fish.exe release\TSB-Auto-Fish\
+          Copy-Item config.json release\TSB-Auto-Fish\
+          Copy-Item README.md release\TSB-Auto-Fish\
+          Compress-Archive -Path release\TSB-Auto-Fish\* -DestinationPath release\TSB-Auto-Fish-Windows.zip -Force
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TSB-Auto-Fish-Windows
+          path: release/TSB-Auto-Fish-Windows.zip
+
+      - name: Publish GitHub Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/TSB-Auto-Fish-Windows.zip
+          generate_release_notes: true

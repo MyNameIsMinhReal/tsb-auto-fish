@@ -1,0 +1,49 @@
+{
+  "hotkeys": {
+    "toggle_vk": 117,
+    "debug_vk": 118,
+    "stop_vk": 119,
+    "snap_vk": 120
+  },
+  "safety": {
+    "only_when_roblox_focused": true,
+    "show_debug_window": true
+  },
+  "fishing": {
+    "cast_key": "e",
+    "cast_hold_sec": 0.95,
+    "post_cast_delay_sec": 0.85,
+    "e_retry_check_delay_sec": 0.35,
+    "hook_action": "click",
+    "hook_hold_sec": 0.08,
+    "post_hook_delay_sec": 0.25,
+    "hook_grace_sec": 2.2,
+    "wait_bite_timeout_sec": 28.0,
+    "track_lost_timeout_sec": 1.2,
+    "post_catch_delay_sec": 2.2,
+    "loop_hz": 60
+  },
+  "roi": {
+    "bite_x1": 0.32,
+    "bite_x2": 0.68,
+    "bite_y1": 0.16,
+    "bite_y2": 0.66,
+    "track_x1": 0.24,
+    "track_x2": 0.74,
+    "track_y1": 0.12,
+    "track_y2": 0.92,
+    "prompt_x1": 0.26,
+    "prompt_x2": 0.74,
+    "prompt_y1": 0.28,
+    "prompt_y2": 0.88
+  },
+  "controller": {
+    "kp": 1.0,
+    "kd_bar": 0.16,
+    "kd_fish": 0.08,
+    "gravity_bias": 0.02,
+    "deadzone": 0.008,
+    "top_lock_y": 0.08,
+    "bottom_rest_y": 0.90
+  }
+}

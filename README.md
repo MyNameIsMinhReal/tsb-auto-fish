@@ -1,0 +1,56 @@
+# TSB Auto Fish (External Computer-Vision Macro)
+
+Tool tự động câu cá bên ngoài màn hình cho **The Strongest Battlegrounds (Roblox)** trên Windows bằng Python + OpenCV + Win32 API.
+
+- **Không can thiệp bộ nhớ, không inject game** — chỉ đọc màn hình và gửi phím/chuột chuẩn hệ điều hành.
+- **Tự phát hiện `[E] Lake / Fish`:** Nếu lần nhấn `E` chưa ăn (prompt vẫn còn trên màn hình), tool tự bấm lại ngay mà không phải đợi hết timeout.
+- **Tự nhận diện `!` cá cắn & minigame kéo cá bằng PD Controller:** Chống nhiễu tay quay cần câu, tự bỏ qua thanh câu của người chơi khác, hỗ trợ mọi màu cá và mọi trạng thái màu của thanh bắt cá.
+- **Tự tạm dừng khi Alt-Tab** sang cửa sổ khác ngoài Roblox.
+
+---
+
+## Cách tải và sử dụng (Cực dễ)
+
+### Cách 1: Tải bản `.exe` dùng ngay (Không cần cài Python)
+1. Vào mục **Releases** ở bên phải trang GitHub này.
+2. Tải file **`TSB-Auto-Fish-Windows.zip`** và giải nén ra một thư mục.
+3. Mở game Roblox, đứng sát hồ câu sao cho hiện nút **`[E] Lake / Fish`**.
+4. Nháy đúp **`TSB-Auto-Fish.exe`**, chuyển sang cửa sổ Roblox rồi nhấn **`F6`** để chạy.
+
+### Cách 2: Chạy trực tiếp từ mã nguồn (1 cú nháy đúp)
+1. Nhấn **Code → Download ZIP** rồi giải nén (hoặc `git clone` repo này).
+2. Nháy đúp **`run.bat`** — script sẽ tự kiểm tra Python, tự cài các thư viện trong `requirements.txt` ở lần chạy đầu rồi mở tool luôn.
+
+*(Nếu muốn tự đóng gói ra file `.exe` + `.zip` trên máy mình, chỉ cần nháy đúp **`build_exe.bat`**).*
+
+---
+
+## Phím tắt toàn cục
+
+| Phím | Chức năng |
+| :--- | :--- |
+| **`F6`** | Bắt đầu / Tạm dừng (Start / Pause) |
+| **`F7`** | Bật / Tắt cửa sổ Debug xem khung nhận diện trực tiếp |
+| **`F8`** | **Dừng khẩn cấp (Kill Switch)** — nhả chuột/phím ngay lập tức và thoát |
+| **`F9`** | Chụp ảnh debug (`debug_out/snap_*.png`) để kiểm tra nếu cần căn chỉnh |
+
+---
+
+## Mẹo chạy ổn định
+
+1. Đứng cố định sát mặt hồ sao cho thấy rõ **`[E] Lake / Fish`**, hướng camera nhìn thẳng vào nhân vật và mặt hồ.
+2. Lần đầu nên mở cửa sổ Debug (`F7`) khi bot đang `PAUSED` và tự câu thử 1 con để kiểm tra khung nhận diện (`[E] PROMPT`, `BITE !`, `Track`, `Bar`, `Fish`) đã bám chuẩn chưa.
+3. Nên treo ở khu vực vắng hoặc Private Server để tránh người chơi PvP đánh làm lệch góc camera.
+
+---
+
+## Tinh chỉnh nhanh trong `config.json`
+
+File `config.json` nằm ngay cạnh `bot.py` / `TSB-Auto-Fish.exe` (nếu thiếu sẽ tự tạo mặc định):
+
+- **`fishing.cast_hold_sec`** (`0.95`): Thời gian giữ phím `E` để đầy vòng quăng cần.
+- **`fishing.post_cast_delay_sec`** (`0.85`): Thời gian chờ ngay sau khi thả `E`.
+- **`fishing.e_retry_check_delay_sec`** (`0.35`): Sau khi quăng cần, nếu `[E] Lake / Fish` vẫn còn hiện thì tự nhấn lại `E`.
+- **`fishing.hook_action`** (`"click"`): Thao tác giật cần khi thấy `!` (`"click"`, `"e"`, hoặc `"space"`).
+- **`controller.kd_bar`** (`0.16`): Độ hãm quán tính thanh bắt cá (tăng lên `0.20`–`0.24` nếu thanh bị vọt lố; giảm xuống `0.11` nếu phản ứng hơi chậm).
+- **`safety.only_when_roblox_focused`** (`true`): Chỉ gửi chuột/phím khi cửa sổ Roblox đang được chọn.
