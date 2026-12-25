@@ -71,13 +71,13 @@ DEFAULT_CONFIG: dict = {
     "recovery": {
         "enabled": True,
         "detect_facing_direction": True,
-        "step_forward_every_catches": 2,
+        "step_forward_every_catches": 3,
         "step_forward_steps": 1,
-        "step_forward_hold_sec": 0.16,
+        "step_forward_hold_sec": 0.065,
         "step_forward_verify_e": True,
         "missing_prompt_wait_sec": 0.9,
-        "step_hold_sec": 0.22,
-        "step_settle_sec": 0.24,
+        "step_hold_sec": 0.10,
+        "step_settle_sec": 0.35,
         "max_rounds": 2,
     },
     "roi": {

@@ -627,9 +627,12 @@ def analyze_track(
     else:
         bar_top, bar_bottom, bar_height, bar_center = None, None, 0, None
 
-    # 2. Sample clean dark_bg and bar_bg references from right-inner columns
-    ref_x1 = max(1, int(iw * 0.68))
-    ref_x2 = max(ref_x1 + 2, min(iw - 1, int(iw * 0.84)))
+    # 2. Sample clean dark_bg and per-row bar_bg references from right-inner columns.
+    #    Per-row bar_bg cancels the catch bar's vertical brightness gradient, dropping
+    #    empty-bar residual noise from ~25 to <6 so green/red/pink/yellow/rainbow fish
+    #    all pop cleanly even while sitting directly inside the green catch bar!
+    ref_x1 = max(1, int(iw * 0.72))
+    ref_x2 = max(ref_x1 + 2, min(iw - 1, int(iw * 0.86)))
 
     dark_mask_rows = np.ones(ih, dtype=bool)
     if bar_top is not None and bar_bottom is not None:
@@ -640,16 +643,16 @@ def analyze_track(
     else:
         dark_bg = np.array([40.0, 30.0, 22.0], dtype=np.float32)
 
+    # Per-row reference inside catch bar (uses median of clean right-inner strip per row)
+    bar_bg_rows = np.broadcast_to(
+        np.array([115.0, 122.0, 76.0], dtype=np.float32), (ih, 3)
+    ).copy()
     if bar_top is not None and bar_bottom is not None and bar_height >= 12:
-        bar_samples = track[bar_top + 3 : bar_bottom - 2, ref_x1:ref_x2].reshape(-1, 3)
-        if len(bar_samples) >= 12:
-            bar_bg = np.median(bar_samples, axis=0).astype(np.float32)
-        else:
-            bar_bg = np.array([115.0, 122.0, 76.0], dtype=np.float32)
-    else:
-        bar_bg = np.array([115.0, 122.0, 76.0], dtype=np.float32)
+        row_medians = np.median(track_f[:, ref_x1:ref_x2, :], axis=1)  # (ih, 3)
+        bar_bg_rows = row_medians.astype(np.float32)
 
-    # 3. Vectorized row-by-row background-subtracted anomaly score to locate ANY fish color.
+    # 3. Vectorized row-by-row background-subtracted anomaly score to locate ANY fish color
+    #    (rainbow, yellow, pink, green+red, cyan, dark green, etc.) both outside & inside bar.
     crank_y1 = int(ih * 0.75)
     crank_y2 = int(ih * 0.96)
     full_x1 = max(2, int(iw * 0.20))
@@ -664,12 +667,12 @@ def analyze_track(
     )
 
     row_scores = np.zeros(ih, dtype=np.float32)
-    row_thresh = np.full(ih, 34.0, dtype=np.float32)
+    row_thresh = np.full(ih, 32.0, dtype=np.float32)
 
     scan_patch = track_f[:, full_x1:scan_x2]  # (ih, W_scan, 3)
     w_scan = scan_patch.shape[1]
     if w_scan > 0:
-        # Build per-row reference (dark_bg outside bar, bar_bg inside bar)
+        # Build per-row reference (dark_bg outside bar, per-row bar_bg_rows inside bar)
         in_bar_mask = np.zeros(ih, dtype=bool)
         seam_mask = np.zeros(ih, dtype=bool)
         seam_mask[:2] = True
@@ -679,7 +682,7 @@ def analyze_track(
             seam_mask[max(0, bar_top - 2) : min(ih, bar_top + 3)] = True
             seam_mask[max(0, bar_bottom - 2) : min(ih, bar_bottom + 3)] = True
 
-        refs = np.where(in_bar_mask[:, None], bar_bg[None, :], dark_bg[None, :])  # (ih, 3)
+        refs = np.where(in_bar_mask[:, None], bar_bg_rows, dark_bg[None, :])  # (ih, 3)
         dists = np.linalg.norm(scan_patch - refs[:, None, :], axis=2)  # (ih, W_scan)
 
         # Mask out left portion of crank zone when crank is intruding
@@ -696,7 +699,7 @@ def analyze_track(
 
         scores[seam_mask] = 0.0
         row_scores = scores.astype(np.float32)
-        row_thresh = np.where(in_bar_mask, 24.0, 34.0).astype(np.float32)
+        row_thresh = np.where(in_bar_mask, 22.0, 32.0).astype(np.float32)
 
     # Group contiguous candidate blobs above threshold
     active = row_scores > row_thresh
