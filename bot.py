@@ -51,6 +51,13 @@ DEFAULT_CONFIG: dict = {
         "post_catch_delay_sec": 2.2,
         "loop_hz": 60,
     },
+    "recovery": {
+        "enabled": True,
+        "missing_prompt_wait_sec": 1.2,
+        "step_hold_sec": 0.22,
+        "step_settle_sec": 0.28,
+        "max_rounds": 2,
+    },
     "roi": {
         "bite_x1": 0.32,
         "bite_x2": 0.68,
@@ -236,6 +243,21 @@ class FishingBot:
         self._last_warn_time: float = 0.0
         self._prompt_streak: int = 0
 
+        # Auto-reposition recovery state (bounded 3x3 micro-step probe around origin)
+        self._recover_steps: list[str] = [
+            "w", "w",        # forward 1, forward 2 toward lake
+            "s", "s", "s",   # back to origin + 1 step back (if walked too far forward)
+            "w", "a",        # back to origin + 1 step left
+            "w",             # forward-left
+            "s", "d", "d",   # 1 step right of origin
+            "w",             # forward-right
+            "s", "a",        # return cleanly to origin
+        ]
+        self._recover_idx: int = 0
+        self._recover_round: int = 0
+        self._recover_next_action_at: float = 0.0
+        self._skip_recover_once: bool = False
+
         # PD controller history
         self.prev_bar_norm: Optional[float] = None
         self.prev_fish_norm: Optional[float] = None
@@ -279,6 +301,12 @@ class FishingBot:
             if new_state == "REELING":
                 self.track_seen_in_reel = self.track_box is not None
                 self.track_lost_since = None
+                self._recover_round = 0
+                self._skip_recover_once = False
+            elif new_state == "RECOVERING":
+                self.io.release_all()
+                self._recover_idx = 0
+                self._recover_next_action_at = time.perf_counter()
             else:
                 self.io.set_left_mouse(False)
                 self.track_box = None
@@ -496,7 +524,71 @@ class FishingBot:
                             if bang_box is not None:
                                 self._do_hook()
                             else:
-                                self._do_cast()
+                                rcv = self.cfg.get("recovery", {})
+                                rcv_enabled = bool(rcv.get("enabled", True))
+                                prompt_box = detect_e_prompt(
+                                    frame, roi_cfg, screen_size=self.screen_size
+                                )
+                                if prompt_box is not None or not rcv_enabled or self._skip_recover_once:
+                                    if prompt_box is not None:
+                                        self._recover_round = 0
+                                    self._skip_recover_once = False
+                                    self._do_cast()
+                                else:
+                                    # Wait briefly for [E] prompt to fade in before nudging
+                                    wait_sec = float(rcv.get("missing_prompt_wait_sec", 1.2))
+                                    if (now - self.state_since) >= wait_sec:
+                                        max_rounds = int(rcv.get("max_rounds", 2))
+                                        if self._recover_round < max_rounds:
+                                            self._recover_round += 1
+                                            print(
+                                                f"[{time.strftime('%H:%M:%S')}] [E] prompt missing -> "
+                                                f"repositioning (round {self._recover_round}/{max_rounds})..."
+                                            )
+                                            self._set_state("RECOVERING")
+                                        else:
+                                            # Exhausted recovery rounds -> fallback cast once so we never deadlock
+                                            print(
+                                                f"[{time.strftime('%H:%M:%S')}] [E] still not found after recovery -> fallback cast."
+                                            )
+                                            self._recover_round = 0
+                                            self._skip_recover_once = True
+                                            self._do_cast()
+
+                    elif self.state == "RECOVERING":
+                        # Immediately stop moving if [E] prompt, bite, or track appears!
+                        tb = detect_fishing_track(
+                            frame, roi_cfg, screen_size=self.screen_size
+                        )
+                        if tb is not None:
+                            self.track_box = tb
+                            self._set_state("REELING")
+                        else:
+                            bang_box = detect_bite_exclamation(frame, roi_cfg)
+                            if bang_box is not None:
+                                self._do_hook()
+                            else:
+                                prompt_box = detect_e_prompt(
+                                    frame, roi_cfg, screen_size=self.screen_size
+                                )
+                                if prompt_box is not None:
+                                    print(
+                                        f"[{time.strftime('%H:%M:%S')}] Found [E] prompt after repositioning!"
+                                    )
+                                    self._recover_round = 0
+                                    self._do_cast()
+                                elif now >= self._recover_next_action_at:
+                                    rcv = self.cfg.get("recovery", {})
+                                    if self._recover_idx < len(self._recover_steps):
+                                        key = self._recover_steps[self._recover_idx]
+                                        self._recover_idx += 1
+                                        step_hold = float(rcv.get("step_hold_sec", 0.22))
+                                        step_settle = float(rcv.get("step_settle_sec", 0.28))
+                                        self.io.press_key(key, hold_sec=step_hold)
+                                        self._recover_next_action_at = time.perf_counter() + step_settle
+                                    else:
+                                        # Completed 3x3 probe back to origin; return to IDLE
+                                        self._set_state("IDLE")
 
                     elif self.state == "WAITING_BITE":
                         # Check if minigame started directly
