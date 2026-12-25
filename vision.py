@@ -226,6 +226,73 @@ def detect_e_prompt(
     return best[1] if best is not None else None
 
 
+def detect_lake_direction(
+    horizon_frame: np.ndarray,
+) -> Tuple[str, Tuple[float, float, float]]:
+    """Detect where the lake water is relative to the player's camera orientation.
+
+    Expects a wide viewport strip covering roughly x=[0.05..0.95], y=[0.30..0.60]
+    (or a full screen frame). Returns (direction, (left_ratio, front_ratio, right_ratio))
+    where direction is one of 'FRONT', 'LEFT', 'RIGHT', or 'BACK'.
+    """
+    h, w = horizon_frame.shape[:2]
+    b = horizon_frame[:, :, 0].astype(np.int16)
+    g = horizon_frame[:, :, 1].astype(np.int16)
+    r = horizon_frame[:, :, 2].astype(np.int16)
+
+    # Cool icy blue-grey lake water (works in snowy daytime and dark rainy night;
+    # excludes bright neutral snow and dark rocks/trees)
+    water = (
+        (b >= 75)
+        & (b <= 215)
+        & ((b - r) >= 14)
+        & ((b - g) >= 2)
+        & ((g - r) >= 6)
+    )
+
+    # Support both full-frame input and pre-cropped horizon strip
+    if h >= w * 0.45:
+        y1_side, y2_side = int(h * 0.32), int(h * 0.60)
+        y1_front, y2_front = int(h * 0.30), int(h * 0.54)
+        x1_l, x2_l = int(w * 0.05), int(w * 0.34)
+        x1_f, x2_f = int(w * 0.32), int(w * 0.68)
+        x1_r, x2_r = int(w * 0.66), int(w * 0.95)
+    else:
+        y1_side, y2_side = 0, h
+        y1_front, y2_front = 0, max(1, int(h * 0.82))
+        x1_l, x2_l = 0, int(w * 0.32)
+        x1_f, x2_f = int(w * 0.30), int(w * 0.70)
+        x1_r, x2_r = int(w * 0.68), w
+
+    fl = float(water[y1_side:y2_side, x1_l:x2_l].mean()) if x2_l > x1_l else 0.0
+    ff = float(water[y1_front:y2_front, x1_f:x2_f].mean()) if x2_f > x1_f else 0.0
+    fr = float(water[y1_side:y2_side, x1_r:x2_r].mean()) if x2_r > x1_r else 0.0
+
+    if ff >= 0.55 and abs(fl - fr) <= 0.25:
+        direction = "FRONT"
+    elif fl >= 0.40 and fl > fr + 0.18 and fl > ff + 0.10:
+        direction = "LEFT"
+    elif fr >= 0.40 and fr > fl + 0.18 and fr > ff + 0.10:
+        direction = "RIGHT"
+    elif max(fl, ff, fr) < 0.22:
+        direction = "BACK"
+    else:
+        direction = "FRONT" if ff >= max(fl, fr) else ("LEFT" if fl >= fr else "RIGHT")
+
+    return direction, (fl, ff, fr)
+
+
+def direction_to_keys(direction: str) -> Tuple[str, str, str, str]:
+    """Map detected lake direction to (forward, back, left, right) WASD keys."""
+    mapping = {
+        "FRONT": ("w", "s", "a", "d"),
+        "LEFT": ("a", "d", "s", "w"),
+        "RIGHT": ("d", "a", "w", "s"),
+        "BACK": ("s", "w", "d", "a"),
+    }
+    return mapping.get(direction, ("w", "s", "a", "d"))
+
+
 def _validate_track_interior(
     frame: np.ndarray,
     ix: int,
@@ -584,6 +651,7 @@ def draw_debug_overlay(
     track_box: Optional[Box] = None,
     analysis: Optional[TrackAnalysis] = None,
     prompt_box: Optional[Box] = None,
+    lake_dir: str = "FRONT",
     holding_mouse: bool = False,
     fps: float = 0.0,
 ) -> np.ndarray:
@@ -630,7 +698,8 @@ def draw_debug_overlay(
                 cv2.line(vis, (ix - 16, fy), (ix + iw + 16, fy), (0, 220, 255), 2)
 
     # HUD banner (2 lines with full live telemetry)
-    hud1 = f"State: {state_name} | LMB: {'HOLD' if holding_mouse else 'UP'} | FPS: {fps:.0f}"
+    fwd_key = direction_to_keys(lake_dir)[0].upper()
+    hud1 = f"State: {state_name} | LMB: {'HOLD' if holding_mouse else 'UP'} | Dir: {lake_dir}({fwd_key}) | FPS: {fps:.0f}"
     if track_box is not None and analysis is not None:
         b_str = f"{analysis.bar_center_norm:.2f}" if analysis.bar_center_norm is not None else "NONE"
         f_str = f"{analysis.fish_y_norm:.2f}" if analysis.fish_y_norm is not None else "NONE"

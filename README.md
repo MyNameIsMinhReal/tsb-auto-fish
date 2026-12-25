@@ -4,7 +4,7 @@ Tool tự động câu cá bên ngoài màn hình cho **The Strongest Battlegrou
 
 - **Không can thiệp bộ nhớ, không inject game** — chỉ đọc màn hình và gửi phím/chuột chuẩn hệ điều hành.
 - **Tự phát hiện `[E] Lake / Fish`:** Nếu lần nhấn `E` chưa ăn (prompt vẫn còn trên màn hình), tool tự bấm lại ngay mà không phải đợi hết timeout.
-- **Tự nhích `W/A/S/D` tìm lại chỗ câu:** Nếu nhân vật bị trượt nhẹ hoặc bị đẩy lệch khỏi tầm nút `[E] Lake / Fish`, bot sẽ tự nhích từng bước nhỏ có kiểm soát quanh vị trí gốc và dừng ngay khi thấy lại `[E]`.
+- **Tự nhận diện hướng mặt hồ & nhích bước thông minh:** Nhận diện hướng nước hồ (`FRONT / LEFT / RIGHT / BACK`) so với góc nhìn nhân vật. Tự động tiến nhẹ 1–2 bước về phía hồ sau mỗi 1–2 lần câu (tự lùi lại nếu nhích lố làm mất `[E]`), và tự nhích tìm lại `[E]` theo hướng hồ nếu bị đẩy lệch.
 - **Tự nhận diện `!` cá cắn & minigame kéo cá bằng PD Controller:** Chống nhiễu tay quay cần câu, tự bỏ qua thanh câu của người chơi khác, hỗ trợ mọi màu cá và mọi trạng thái màu của thanh bắt cá.
 - **Tự tạm dừng khi Alt-Tab** sang cửa sổ khác ngoài Roblox.
 
@@ -54,5 +54,7 @@ File `config.json` nằm ngay cạnh `bot.py` / `TSB-Auto-Fish.exe` (nếu thi�
 - **`fishing.e_retry_check_delay_sec`** (`0.35`): Sau khi quăng cần, nếu `[E] Lake / Fish` vẫn còn hiện thì tự nhấn lại `E`.
 - **`fishing.hook_action`** (`"click"`): Thao tác giật cần khi thấy `!` (`"click"`, `"e"`, hoặc `"space"`).
 - **`controller.kd_bar`** (`0.16`): Độ hãm quán tính thanh bắt cá (tăng lên `0.20`–`0.24` nếu thanh bị vọt lố; giảm xuống `0.11` nếu phản ứng hơi chậm).
-- **`recovery.enabled`** (`true`): Tự nhích `W/A/S/D` quanh vị trí gốc nếu mất nút `[E] Lake / Fish` (chỉnh độ dài mỗi bước qua `step_hold_sec`, mặc định `0.22s`).
+- **`recovery.detect_facing_direction`** (`true`): Tự phát hiện hướng nước hồ (`FRONT / LEFT / RIGHT / BACK`) để chọn đúng phím tiến (`W/A/S/D`) theo góc nhìn hiện tại.
+- **`recovery.step_forward_every_catches`** (`2`): Sau mỗi N lần câu sẽ tự tiến nhẹ về phía hồ (`1` hoặc `2` bước theo `step_forward_steps`, tự lùi 1 bước nếu nhích lố mất `[E]`; đặt `0` để tắt).
+- **`recovery.enabled`** (`true`): Tự nhích tìm lại `[E] Lake / Fish` quanh vị trí gốc nếu bị trượt/đẩy lệch (chỉnh độ dài mỗi bước qua `step_hold_sec`, mặc định `0.22s`).
 - **`safety.only_when_roblox_focused`** (`true`): Chỉ gửi chuột/phím khi cửa sổ Roblox đang được chọn.

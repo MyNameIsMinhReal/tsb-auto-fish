@@ -26,6 +26,8 @@ from vision import (
     detect_bite_exclamation,
     detect_e_prompt,
     detect_fishing_track,
+    detect_lake_direction,
+    direction_to_keys,
     draw_debug_overlay,
 )
 from win_io import HotkeyPoller, InputController, ScreenCapturer, is_roblox_focused
@@ -53,6 +55,11 @@ DEFAULT_CONFIG: dict = {
     },
     "recovery": {
         "enabled": True,
+        "detect_facing_direction": True,
+        "step_forward_every_catches": 2,
+        "step_forward_steps": 1,
+        "step_forward_hold_sec": 0.16,
+        "step_forward_verify_e": True,
         "missing_prompt_wait_sec": 1.2,
         "step_hold_sec": 0.22,
         "step_settle_sec": 0.28,
@@ -243,20 +250,16 @@ class FishingBot:
         self._last_warn_time: float = 0.0
         self._prompt_streak: int = 0
 
-        # Auto-reposition recovery state (bounded 3x3 micro-step probe around origin)
-        self._recover_steps: list[str] = [
-            "w", "w",        # forward 1, forward 2 toward lake
-            "s", "s", "s",   # back to origin + 1 step back (if walked too far forward)
-            "w", "a",        # back to origin + 1 step left
-            "w",             # forward-left
-            "s", "d", "d",   # 1 step right of origin
-            "w",             # forward-right
-            "s", "a",        # return cleanly to origin
-        ]
+        # Auto-reposition recovery state (bounded 3x3 micro-step probe oriented toward lake)
+        self.lake_dir: str = "FRONT"
+        self._last_dir_check: float = 0.0
+        self._recover_steps: list[str] = self._build_recover_steps("FRONT")
         self._recover_idx: int = 0
         self._recover_round: int = 0
         self._recover_next_action_at: float = 0.0
         self._skip_recover_once: bool = False
+        self._catches_since_nudge: int = 0
+        self._pending_forward_nudge: bool = False
 
         # PD controller history
         self.prev_bar_norm: Optional[float] = None
@@ -277,6 +280,12 @@ class FishingBot:
         uw = max(1, ux2 - ux1)
         uh = max(1, uy2 - uy1)
         self.capture_region = (ux1, uy1, uw, uh)
+        # Wide horizon strip for lake-facing direction detection (grabbed only on-demand!)
+        hx1 = max(0, int(sw * 0.05))
+        hy1 = max(0, int(sh * 0.30))
+        hx2 = min(sw, int(sw * 0.95))
+        hy2 = min(sh, int(sh * 0.60))
+        self.horizon_region = (hx1, hy1, max(1, hx2 - hx1), max(1, hy2 - hy1))
         self.local_roi = {
             "bite_x1": (sw * rcfg["bite_x1"] - ux1) / uw,
             "bite_x2": (sw * rcfg["bite_x2"] - ux1) / uw,
@@ -292,6 +301,75 @@ class FishingBot:
             "prompt_y2": (sh * rcfg["prompt_y2"] - uy1) / uh,
         }
 
+    @staticmethod
+    def _build_recover_steps(direction: str) -> list[str]:
+        """Build a zero-net-drift 3x3 probe oriented toward the detected lake direction."""
+        f, b, l, r = direction_to_keys(direction)
+        return [
+            f, f,        # 1..2 steps toward lake
+            b, b, b,     # back to origin + 1 step away (in case walked too far)
+            f, l,        # back to origin + 1 step left
+            f,           # forward-left
+            b, r, r,     # 1 step right of origin
+            f,           # forward-right
+            b, l,        # return cleanly to origin
+        ]
+
+    def _refresh_lake_direction(self, force: bool = False) -> str:
+        rcv = self.cfg.get("recovery", {})
+        if not bool(rcv.get("detect_facing_direction", True)):
+            self.lake_dir = "FRONT"
+            return self.lake_dir
+        now = time.perf_counter()
+        if not force and (now - self._last_dir_check) < 0.75:
+            return self.lake_dir
+        horizon = self.capturer.grab(self.horizon_region)
+        direction, _ = detect_lake_direction(horizon)
+        self.lake_dir = direction
+        self._last_dir_check = now
+        return direction
+
+    def _do_periodic_forward_nudge(self) -> None:
+        """Gently step 1-2 micro-steps toward the lake after N catches, with [E] safety rollback."""
+        rcv = self.cfg.get("recovery", {})
+        steps = max(1, min(3, int(rcv.get("step_forward_steps", 1))))
+        hold = float(rcv.get("step_forward_hold_sec", 0.16))
+        settle = float(rcv.get("step_settle_sec", 0.25))
+        verify_e = bool(rcv.get("step_forward_verify_e", True))
+
+        direction = self._refresh_lake_direction(force=True)
+        fwd, back, _, _ = direction_to_keys(direction)
+        print(
+            f"[{time.strftime('%H:%M:%S')}] Periodic nudge: {steps} step(s) '{fwd.upper()}' "
+            f"(facing={direction})"
+        )
+
+        # Check whether [E] was visible before stepping forward
+        before_frame = self.capturer.grab(self.capture_region)
+        had_prompt_before = (
+            detect_e_prompt(before_frame, self.local_roi, screen_size=self.screen_size)
+            is not None
+        )
+
+        taken = 0
+        for _ in range(steps):
+            self.io.press_key(fwd, hold_sec=hold)
+            taken += 1
+            time.sleep(settle)
+            if verify_e and had_prompt_before:
+                after_frame = self.capturer.grab(self.capture_region)
+                still_has_e = (
+                    detect_e_prompt(after_frame, self.local_roi, screen_size=self.screen_size)
+                    is not None
+                )
+                if not still_has_e:
+                    print(
+                        f"[{time.strftime('%H:%M:%S')}] Stepped past [E] -> rolling back 1 step '{back.upper()}'"
+                    )
+                    self.io.press_key(back, hold_sec=hold * 1.15)
+                    time.sleep(settle)
+                    break
+
     def _set_state(self, new_state: str) -> None:
         if new_state != self.state:
             print(f"[{time.strftime('%H:%M:%S')}] State: {self.state} -> {new_state}")
@@ -305,6 +383,12 @@ class FishingBot:
                 self._skip_recover_once = False
             elif new_state == "RECOVERING":
                 self.io.release_all()
+                direction = self._refresh_lake_direction(force=True)
+                self._recover_steps = self._build_recover_steps(direction)
+                print(
+                    f"[{time.strftime('%H:%M:%S')}] Lake direction detected: {direction} "
+                    f"(primary step='{self._recover_steps[0].upper()}')"
+                )
                 self._recover_idx = 0
                 self._recover_next_action_at = time.perf_counter()
             else:
@@ -414,6 +498,7 @@ class FishingBot:
             track_box=self.track_box,
             analysis=analysis,
             prompt_box=prompt_box,
+            lake_dir=self.lake_dir,
             holding_mouse=self.io.left_down,
             fps=fps,
         )
@@ -496,6 +581,7 @@ class FishingBot:
                     self.io.release_all()
                     # Still run passive detection in debug mode so user can verify calibration!
                     if self.show_debug:
+                        self._refresh_lake_direction(force=False)
                         bang_box = detect_bite_exclamation(frame, roi_cfg)
                         self.track_box = detect_fishing_track(
                             frame, roi_cfg, self.track_box, screen_size=self.screen_size
@@ -526,6 +612,11 @@ class FishingBot:
                             else:
                                 rcv = self.cfg.get("recovery", {})
                                 rcv_enabled = bool(rcv.get("enabled", True))
+                                if self._pending_forward_nudge:
+                                    self._pending_forward_nudge = False
+                                    self._do_periodic_forward_nudge()
+                                    continue
+
                                 prompt_box = detect_e_prompt(
                                     frame, roi_cfg, screen_size=self.screen_size
                                 )
@@ -660,6 +751,15 @@ class FishingBot:
                                     fcfg["track_lost_timeout_sec"]
                                 ):
                                     self.catch_count += 1
+                                    self._catches_since_nudge += 1
+                                    every_n = int(
+                                        self.cfg.get("recovery", {}).get(
+                                            "step_forward_every_catches", 2
+                                        )
+                                    )
+                                    if every_n > 0 and self._catches_since_nudge >= every_n:
+                                        self._catches_since_nudge = 0
+                                        self._pending_forward_nudge = True
                                     print(
                                         f"[{time.strftime('%H:%M:%S')}] Reeling ended (cycles={self.catch_count}). Cooldown..."
                                     )
@@ -697,6 +797,7 @@ class FishingBot:
                         track_box=self.track_box,
                         analysis=analysis,
                         prompt_box=prompt_box,
+                        lake_dir=self.lake_dir,
                         holding_mouse=self.io.left_down,
                         fps=fps,
                     )

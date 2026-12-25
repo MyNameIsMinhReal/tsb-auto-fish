@@ -25,6 +25,11 @@
   },
   "recovery": {
     "enabled": true,
+    "detect_facing_direction": true,
+    "step_forward_every_catches": 2,
+    "step_forward_steps": 1,
+    "step_forward_hold_sec": 0.16,
+    "step_forward_verify_e": true,
     "missing_prompt_wait_sec": 1.2,
     "step_hold_sec": 0.22,
     "step_settle_sec": 0.28,
