@@ -4,6 +4,7 @@ Tool tự động câu cá bên ngoài màn hình cho **The Strongest Battlegrou
 
 - **Không can thiệp bộ nhớ, không inject game** — chỉ đọc màn hình và gửi phím/chuột chuẩn hệ điều hành.
 - **Tự phát hiện `[E] Lake / Fish`:** Nếu lần nhấn `E` chưa ăn (prompt vẫn còn trên màn hình), tool tự bấm lại ngay mà không phải đợi hết timeout.
+- **Tự mở hộp quà (`OPEN PRESENT`):** Khi câu trúng hộp quà Giáng Sinh, tool tự phát hiện nút **`OPEN PRESENT`** ở phía dưới màn hình, tự đưa chuột click mở quà rồi quay lại câu tiếp không bị kẹt.
 - **Tự nhận diện hướng mặt hồ & nhích bước thông minh:** Nhận diện hướng nước hồ (`FRONT / LEFT / RIGHT / BACK`) so với góc nhìn nhân vật. Tự động tiến nhẹ 1–2 bước về phía hồ sau mỗi 1–2 lần câu (tự lùi lại nếu nhích lố làm mất `[E]`), và tự nhích tìm lại `[E]` theo hướng hồ nếu bị đẩy lệch.
 - **Tự nhận diện `!` cá cắn & minigame kéo cá bằng PD Controller:** Chống nhiễu tay quay cần câu, tự bỏ qua thanh câu của người chơi khác, hỗ trợ mọi màu cá và mọi trạng thái màu của thanh bắt cá.
 - **Tự tạm dừng khi Alt-Tab** sang cửa sổ khác ngoài Roblox.
@@ -52,6 +53,7 @@ File `config.json` nằm ngay cạnh `bot.py` / `TSB-Auto-Fish.exe` (nếu thi�
 - **`fishing.cast_hold_sec`** (`0.95`): Thời gian giữ phím `E` để đầy vòng quăng cần.
 - **`fishing.post_cast_delay_sec`** (`0.85`): Thời gian chờ ngay sau khi thả `E`.
 - **`fishing.e_retry_check_delay_sec`** (`0.35`): Sau khi quăng cần, nếu `[E] Lake / Fish` vẫn còn hiện thì tự nhấn lại `E`.
+- **`fishing.auto_open_present`** (`true`): Tự click nút **`OPEN PRESENT`** khi câu trúng hộp quà (đợi `open_present_delay_sec = 1.3s` rồi câu tiếp).
 - **`fishing.hook_action`** (`"click"`): Thao tác giật cần khi thấy `!` (`"click"`, `"e"`, hoặc `"space"`).
 - **`controller.kd_bar`** (`0.16`): Độ hãm quán tính thanh bắt cá (tăng lên `0.20`–`0.24` nếu thanh bị vọt lố; giảm xuống `0.11` nếu phản ứng hơi chậm).
 - **`recovery.detect_facing_direction`** (`true`): Tự phát hiện hướng nước hồ (`FRONT / LEFT / RIGHT / BACK`) để chọn đúng phím tiến (`W/A/S/D`) theo góc nhìn hiện tại.

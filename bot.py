@@ -27,6 +27,7 @@ from vision import (
     detect_e_prompt,
     detect_fishing_track,
     detect_lake_direction,
+    detect_open_present_button,
     direction_to_keys,
     draw_debug_overlay,
 )
@@ -51,6 +52,8 @@ DEFAULT_CONFIG: dict = {
         "wait_bite_timeout_sec": 28.0,
         "track_lost_timeout_sec": 1.2,
         "post_catch_delay_sec": 2.2,
+        "auto_open_present": True,
+        "open_present_delay_sec": 1.3,
         "loop_hz": 60,
     },
     "recovery": {
@@ -78,6 +81,10 @@ DEFAULT_CONFIG: dict = {
         "prompt_x2": 0.74,
         "prompt_y1": 0.28,
         "prompt_y2": 0.88,
+        "present_x1": 0.35,
+        "present_x2": 0.65,
+        "present_y1": 0.72,
+        "present_y2": 0.88,
     },
     "controller": {
         "kp": 1.0,
@@ -249,6 +256,8 @@ class FishingBot:
         self.last_fish_seen_time: float = 0.0
         self._last_warn_time: float = 0.0
         self._prompt_streak: int = 0
+        self._present_streak: int = 0
+        self.presents_opened: int = 0
 
         # Auto-reposition recovery state (bounded 3x3 micro-step probe oriented toward lake)
         self.lake_dir: str = "FRONT"
@@ -273,10 +282,22 @@ class FishingBot:
         sw, sh = self.capturer.screen_w, self.capturer.screen_h
         self.screen_size = (sw, sh)
         rcfg = cfg["roi"]
-        ux1 = max(0, int(sw * min(rcfg["bite_x1"], rcfg["track_x1"], rcfg["prompt_x1"])))
-        uy1 = max(0, int(sh * min(rcfg["bite_y1"], rcfg["track_y1"], rcfg["prompt_y1"])))
-        ux2 = min(sw, int(sw * max(rcfg["bite_x2"], rcfg["track_x2"], rcfg["prompt_x2"])))
-        uy2 = min(sh, int(sh * max(rcfg["bite_y2"], rcfg["track_y2"], rcfg["prompt_y2"])))
+        ux1 = max(
+            0,
+            int(sw * min(rcfg["bite_x1"], rcfg["track_x1"], rcfg["prompt_x1"], rcfg["present_x1"])),
+        )
+        uy1 = max(
+            0,
+            int(sh * min(rcfg["bite_y1"], rcfg["track_y1"], rcfg["prompt_y1"], rcfg["present_y1"])),
+        )
+        ux2 = min(
+            sw,
+            int(sw * max(rcfg["bite_x2"], rcfg["track_x2"], rcfg["prompt_x2"], rcfg["present_x2"])),
+        )
+        uy2 = min(
+            sh,
+            int(sh * max(rcfg["bite_y2"], rcfg["track_y2"], rcfg["prompt_y2"], rcfg["present_y2"])),
+        )
         uw = max(1, ux2 - ux1)
         uh = max(1, uy2 - uy1)
         self.capture_region = (ux1, uy1, uw, uh)
@@ -299,6 +320,10 @@ class FishingBot:
             "prompt_x2": (sw * rcfg["prompt_x2"] - ux1) / uw,
             "prompt_y1": (sh * rcfg["prompt_y1"] - uy1) / uh,
             "prompt_y2": (sh * rcfg["prompt_y2"] - uy1) / uh,
+            "present_x1": (sw * rcfg["present_x1"] - ux1) / uw,
+            "present_x2": (sw * rcfg["present_x2"] - ux1) / uw,
+            "present_y1": (sh * rcfg["present_y1"] - uy1) / uh,
+            "present_y2": (sh * rcfg["present_y2"] - uy1) / uh,
         }
 
     @staticmethod
@@ -403,6 +428,23 @@ class FishingBot:
                 self.bar_vel = 0.0
                 self.fish_vel = 0.0
 
+    def _do_open_present(self, present_box: Box) -> None:
+        """Click the 'OPEN PRESENT' UI button in screen coordinates."""
+        ux, uy, _, _ = self.capture_region
+        bx, by, bw, bh = present_box
+        sx = ux + bx + bw // 2
+        sy = uy + by + bh // 2
+        self.presents_opened += 1
+        print(
+            f"[{time.strftime('%H:%M:%S')}] 'OPEN PRESENT' detected -> clicking ({sx}, {sy}) "
+            f"[presents={self.presents_opened}]"
+        )
+        self.io.click_at(sx, sy, hold_sec=0.08, restore_cursor=True)
+        delay = float(self.cfg["fishing"].get("open_present_delay_sec", 1.3))
+        time.sleep(delay)
+        self._present_streak = 0
+        self._set_state("IDLE")
+
     def _do_cast(self) -> None:
         fcfg = self.cfg["fishing"]
         self.io.set_left_mouse(False)
@@ -483,6 +525,7 @@ class FishingBot:
         bang_box: Optional[Box],
         analysis: Optional[TrackAnalysis],
         prompt_box: Optional[Box],
+        present_box: Optional[Box],
         fps: float,
     ) -> None:
         out_dir = APP_DIR / "debug_out"
@@ -498,6 +541,7 @@ class FishingBot:
             track_box=self.track_box,
             analysis=analysis,
             prompt_box=prompt_box,
+            present_box=present_box,
             lake_dir=self.lake_dir,
             holding_mouse=self.io.left_down,
             fps=fps,
@@ -573,6 +617,7 @@ class FishingBot:
                 frame = self.capturer.grab(self.capture_region)
                 bang_box: Optional[Box] = None
                 prompt_box: Optional[Box] = None
+                present_box: Optional[Box] = None
                 analysis: Optional[TrackAnalysis] = None
 
                 focused = (not self.only_roblox) or is_roblox_focused()
@@ -589,6 +634,9 @@ class FishingBot:
                         if self.track_box is not None:
                             analysis = analyze_track(frame, self.track_box, self.prev_fish_y)
                         else:
+                            present_box = detect_open_present_button(
+                                frame, roi_cfg, screen_size=self.screen_size
+                            )
                             prompt_box = detect_e_prompt(
                                 frame, roi_cfg, screen_size=self.screen_size
                             )
@@ -596,6 +644,19 @@ class FishingBot:
                     self.io.release_all()
                 else:
                     now = time.perf_counter()
+
+                    # Check for 'OPEN PRESENT' button whenever not actively reeling a fish
+                    if self.state != "REELING" and bool(fcfg.get("auto_open_present", True)):
+                        present_box = detect_open_present_button(
+                            frame, roi_cfg, screen_size=self.screen_size
+                        )
+                        if present_box is not None:
+                            self._present_streak += 1
+                            if self._present_streak >= 2:
+                                self._do_open_present(present_box)
+                                continue
+                        else:
+                            self._present_streak = 0
 
                     if self.state == "IDLE":
                         # If minigame or bite is already active, jump straight in
@@ -786,7 +847,7 @@ class FishingBot:
 
                 if self.hotkeys.just_pressed(self.vk_snap) or snap_requested:
                     snap_requested = False
-                    self._save_snapshot(frame, label, bang_box, analysis, prompt_box, fps)
+                    self._save_snapshot(frame, label, bang_box, analysis, prompt_box, present_box, fps)
 
                 if self.show_debug:
                     vis = draw_debug_overlay(
@@ -797,6 +858,7 @@ class FishingBot:
                         track_box=self.track_box,
                         analysis=analysis,
                         prompt_box=prompt_box,
+                        present_box=present_box,
                         lake_dir=self.lake_dir,
                         holding_mouse=self.io.left_down,
                         fps=fps,

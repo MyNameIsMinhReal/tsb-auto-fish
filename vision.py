@@ -226,6 +226,91 @@ def detect_e_prompt(
     return best[1] if best is not None else None
 
 
+def detect_open_present_button(
+    frame: np.ndarray,
+    roi_cfg: Dict[str, float],
+    screen_size: Optional[Tuple[int, int]] = None,
+) -> Optional[Box]:
+    """Detect the bottom-center dark 'OPEN PRESENT' UI button above the RAMPAGE bar."""
+    fh, fw = frame.shape[:2]
+    sw, sh = screen_size if screen_size is not None else (fw, fh)
+
+    if "present_x1" in roi_cfg:
+        x1, y1, x2, y2 = _clip_roi((fh, fw), roi_cfg, "present")
+    else:
+        x1 = int(fw * 0.32)
+        x2 = int(fw * 0.68)
+        y1 = int(fh * 0.72)
+        y2 = int(fh * 0.89)
+
+    roi = frame[y1:y2, x1:x2]
+    if roi.size == 0:
+        return None
+
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    min_ch = roi.min(axis=2)
+    max_ch = roi.max(axis=2)
+    sat = max_ch.astype(np.int16) - min_ch.astype(np.int16)
+
+    # Solid flat neutral dark-charcoal button background (BGR ~ [57, 52, 53])
+    dark_btn = ((gray >= 32) & (gray <= 88) & (sat <= 20)).astype(np.uint8) * 255
+    # Close tiny horizontal text cutouts inside the solid rectangle
+    dark_btn = cv2.morphologyEx(dark_btn, cv2.MORPH_CLOSE, np.ones((7, 11), np.uint8))
+
+    cnts, _ = cv2.findContours(dark_btn, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    min_w = max(110, int(sw * 0.10))
+    max_w = max(240, int(sw * 0.24))
+    min_h = max(26, int(sh * 0.032))
+    max_h = max(65, int(sh * 0.085))
+
+    best: Optional[Tuple[float, Box]] = None
+    roi_mid_x = (x2 - x1) * 0.5
+    for c in cnts:
+        bx, by, bw, bh = cv2.boundingRect(c)
+        if not (min_w <= bw <= max_w and min_h <= bh <= max_h):
+            continue
+        aspect = bw / float(max(1, bh))
+        if not (3.2 <= aspect <= 7.2):
+            continue
+
+        # Must be horizontally centered above the RAMPAGE bar
+        bcx = bx + bw * 0.5
+        if abs(bcx - roi_mid_x) > (x2 - x1) * 0.22:
+            continue
+
+        patch = roi[by : by + bh, bx : bx + bw]
+        pg = gray[by : by + bh, bx : bx + bw]
+        psat = sat[by : by + bh, bx : bx + bw]
+        pmin = min_ch[by : by + bh, bx : bx + bw]
+
+        dark_mask = (pg >= 32) & (pg <= 88) & (psat <= 20)
+        dark_ratio = float(dark_mask.mean())
+        if dark_ratio < 0.72:
+            continue
+
+        # Solid UI button background has very low gray variance (std < 11)
+        dark_std = float(pg[dark_mask].std())
+        if dark_std > 12.0:
+            continue
+
+        # Crisp centered white uppercase text ('OPEN PRESENT')
+        text_mask = (pmin >= 185) & (psat <= 28)
+        text_ratio = float(text_mask.mean())
+        if not (0.03 <= text_ratio <= 0.22):
+            continue
+
+        # Verify text is concentrated in the center band, not touching outer edges
+        edge_text = float(text_mask[: max(2, bh // 6), :].mean() + text_mask[-max(2, bh // 6) :, :].mean())
+        if edge_text > 0.04:
+            continue
+
+        score = dark_ratio * (bw * bh) / (1.0 + dark_std)
+        if best is None or score > best[0]:
+            best = (score, (int(x1 + bx), int(y1 + by), int(bw), int(bh)))
+
+    return best[1] if best is not None else None
+
+
 def detect_lake_direction(
     horizon_frame: np.ndarray,
 ) -> Tuple[str, Tuple[float, float, float]]:
@@ -651,6 +736,7 @@ def draw_debug_overlay(
     track_box: Optional[Box] = None,
     analysis: Optional[TrackAnalysis] = None,
     prompt_box: Optional[Box] = None,
+    present_box: Optional[Box] = None,
     lake_dir: str = "FRONT",
     holding_mouse: bool = False,
     fps: float = 0.0,
@@ -670,6 +756,13 @@ def draw_debug_overlay(
         cv2.rectangle(vis, (px, py), (px + pw, py + ph), (255, 140, 0), 2)
         cv2.putText(
             vis, "[E] PROMPT", (px, max(20, py - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 165, 40), 2
+        )
+
+    if present_box is not None:
+        gx, gy, gw, gh = present_box
+        cv2.rectangle(vis, (gx, gy), (gx + gw, gy + gh), (0, 215, 255), 3)
+        cv2.putText(
+            vis, "OPEN PRESENT", (gx, max(20, gy - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 215, 255), 2
         )
 
     if bang_box is not None:
@@ -705,6 +798,8 @@ def draw_debug_overlay(
         f_str = f"{analysis.fish_y_norm:.2f}" if analysis.fish_y_norm is not None else "NONE"
         zone = "IN" if analysis.fish_in_bar else "OUT"
         hud2 = f"Track: {track_box[2]}x{track_box[3]} | Bar: {b_str} | Fish: {f_str} ({zone}, s={analysis.fish_score:.0f})"
+    elif present_box is not None:
+        hud2 = "Present: [OPEN PRESENT] button detected -> auto-click!"
     elif prompt_box is not None:
         hud2 = "Prompt: [E] Lake / Fish detected | Press F6 to start"
     else:

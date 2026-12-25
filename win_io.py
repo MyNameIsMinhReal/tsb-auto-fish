@@ -27,6 +27,7 @@ user32 = ctypes.windll.user32
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
 
+MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 
@@ -173,9 +174,9 @@ class InputController:
         self.left_down: bool = False
         self._held_keys: set[str] = set()
 
-    def _send_mouse(self, flags: int) -> None:
+    def _send_mouse(self, flags: int, dx: int = 0, dy: int = 0) -> None:
         inp = INPUT(type=INPUT_MOUSE)
-        inp.mi = MOUSEINPUT(0, 0, 0, flags, 0, 0)
+        inp.mi = MOUSEINPUT(dx, dy, 0, flags, 0, 0)
         user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
 
     def _send_scan_key(self, vk_code: int, scan_code: int, key_up: bool = False) -> None:
@@ -196,6 +197,26 @@ class InputController:
         self.set_left_mouse(True)
         time.sleep(max(0.01, hold_sec))
         self.set_left_mouse(False)
+
+    def click_at(
+        self,
+        screen_x: int,
+        screen_y: int,
+        hold_sec: float = 0.07,
+        restore_cursor: bool = True,
+    ) -> None:
+        """Move cursor to (screen_x, screen_y), wake Roblox hover, click LMB, and restore."""
+        prev_pos = win32gui.GetCursorPos() if restore_cursor else None
+        self.set_left_mouse(False)
+        user32.SetCursorPos(int(screen_x), int(screen_y))
+        # Tiny relative mouse move so Roblox registers UI button hover before click
+        self._send_mouse(MOUSEEVENTF_MOVE, dx=1, dy=0)
+        time.sleep(0.05)
+        self.click_left(hold_sec=hold_sec)
+        time.sleep(0.04)
+        if prev_pos is not None:
+            user32.SetCursorPos(int(prev_pos[0]), int(prev_pos[1]))
+            self._send_mouse(MOUSEEVENTF_MOVE, dx=1, dy=0)
 
     def press_key(self, key_name: str, hold_sec: float = 0.12) -> None:
         pair = SCAN_CODES.get(key_name.lower())
