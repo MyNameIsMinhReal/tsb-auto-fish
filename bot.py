@@ -30,6 +30,7 @@ from vision import (
     detect_open_present_button,
     direction_to_keys,
     draw_debug_overlay,
+    is_track_patch_valid,
 )
 from win_io import (
     HotkeyPoller,
@@ -284,6 +285,7 @@ class FishingBot:
         self._last_warn_time: float = 0.0
         self._prompt_streak: int = 0
         self._present_streak: int = 0
+        self._bite_streak: int = 0
         self.presents_opened: int = 0
 
         # Auto-reposition recovery state (bounded 3x3 micro-step probe oriented toward lake)
@@ -517,6 +519,7 @@ class FishingBot:
             self.state = new_state
             self.state_since = time.perf_counter()
             self._prompt_streak = 0
+            self._bite_streak = 0
             if new_state == "REELING":
                 self.track_seen_in_reel = self.track_box is not None
                 self.track_lost_since = None
@@ -733,32 +736,36 @@ class FishingBot:
                         debug_win.close()
 
                 # Ultra-fast 60 FPS hot path when actively REELING with locked track & focused Roblox!
+                # Never take fast path while track_lost_since is active (prevents post-catch spam!).
                 fast_reel_active = (
                     self.running
                     and self.state == "REELING"
                     and self.track_box is not None
+                    and self.track_lost_since is None
                     and ((not self.only_roblox) or is_roblox_focused(self.roblox_hwnd))
                 )
                 if fast_reel_active and (self._reel_frame_idx % 6 != 0) and not snap_requested:
                     patch_info = self._grab_locked_track_patch()
                     if patch_info is not None:
                         patch, ox, oy = patch_info
-                        local_tb = (ox, oy, self.track_box[2], self.track_box[3])
-                        an = analyze_track(patch, local_tb, self.prev_fish_y)
-                        # Verify track is still genuinely present (bar detected OR dark interior valid)
-                        if an.bar_center is not None:
-                            now = time.perf_counter()
-                            self._reel_frame_idx += 1
-                            self.track_seen_in_reel = True
-                            self.track_lost_since = None
-                            self._update_reeling_control(an, now)
-                            elapsed = time.perf_counter() - t0
-                            fps = 0.85 * fps + 0.15 * (1.0 / max(1e-4, elapsed))
-                            sleep_time = target_dt - elapsed
-                            if sleep_time > 0:
-                                time.sleep(sleep_time)
-                            continue
-                        # Track may have shifted or disappeared -> fall through to full check!
+                        tw, th = self.track_box[2], self.track_box[3]
+                        if is_track_patch_valid(patch, ox, oy, tw, th):
+                            local_tb = (ox, oy, tw, th)
+                            an = analyze_track(patch, local_tb, self.prev_fish_y)
+                            if an.bar_center is not None:
+                                now = time.perf_counter()
+                                self._reel_frame_idx += 1
+                                self.track_seen_in_reel = True
+                                self.track_lost_since = None
+                                self._update_reeling_control(an, now)
+                                elapsed = time.perf_counter() - t0
+                                fps = 0.85 * fps + 0.15 * (1.0 / max(1e-4, elapsed))
+                                sleep_time = target_dt - elapsed
+                                if sleep_time > 0:
+                                    time.sleep(sleep_time)
+                                continue
+                        # Track vanished or shifted -> immediately release LMB & run full verify!
+                        self.io.set_left_mouse(False)
 
                 frame = self._grab_roi_frame(fast_foreground=self.running)
                 roi_cfg = self.local_roi
@@ -926,9 +933,13 @@ class FishingBot:
                         else:
                             bang_box = detect_bite_exclamation(frame, roi_cfg)
                             if bang_box is not None:
-                                print(f"[{time.strftime('%H:%M:%S')}] Bite detected! Hooking...")
-                                self._do_hook()
+                                self._bite_streak += 1
+                                if self._bite_streak >= 2:
+                                    print(f"[{time.strftime('%H:%M:%S')}] Bite detected! Hooking...")
+                                    self._bite_streak = 0
+                                    self._do_hook()
                             else:
+                                self._bite_streak = 0
                                 # Detect if [E] Lake / Fish prompt is STILL on screen -> E missed, retry!
                                 retry_delay = float(fcfg.get("e_retry_check_delay_sec", 0.35))
                                 if (now - self.state_since) >= retry_delay:

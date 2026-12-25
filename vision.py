@@ -558,15 +558,57 @@ def _longest_true_run(mask_1d: np.ndarray, max_gap: int = 3) -> Optional[Tuple[i
     return best_start, best_end
 
 
+def is_track_patch_valid(
+    patch: np.ndarray, ox: int, oy: int, tw: int, th: int
+) -> bool:
+    """Ultra-fast (<0.08ms) check that the locked track is still physically on screen."""
+    ph, pw = patch.shape[:2]
+    if oy < 0 or ox < 0 or (oy + th) > ph or (ox + tw) > pw:
+        return False
+
+    # 1. Right white border wall immediately outside interior must still be bright
+    rx1 = max(0, ox + tw - 2)
+    rx2 = min(pw, ox + tw + max(4, int(tw * 0.20)))
+    if rx2 <= rx1:
+        return False
+    right_gray = cv2.cvtColor(patch[oy : oy + th, rx1:rx2], cv2.COLOR_BGR2GRAY)
+    if float((right_gray.max(axis=1) >= 145).mean()) < 0.65:
+        return False
+
+    # 2. Track interior must still contain dark navy/charcoal background (>= 18%)
+    interior = patch[oy : oy + th, ox : ox + tw]
+    max_ch = interior.max(axis=2)
+    if float((max_ch <= 82).mean()) < 0.18:
+        return False
+    if float(np.percentile(max_ch, 35)) > 72.0:
+        return False
+
+    return True
+
+
 def analyze_track(
     frame: np.ndarray,
     track_box: Box,
     prev_fish_y: Optional[float] = None,
 ) -> TrackAnalysis:
-    """Vectorized (<0.4ms) detector for catch bar (color-invariant) and fish icon."""
+    """Vectorized (<0.7ms) detector for catch bar (color-invariant) and fish icon."""
     ix, iy, iw, ih = track_box
     track = frame[iy : iy + ih, ix : ix + iw]
     track_f = track.astype(np.float32)
+
+    # Sanity check: a genuine fishing track interior always has dark navy background
+    max_ch_all = track.max(axis=2)
+    if float((max_ch_all <= 82).mean()) < 0.15:
+        return TrackAnalysis(
+            bar_top=None,
+            bar_bottom=None,
+            bar_center=None,
+            bar_height=0,
+            fish_y=None,
+            fish_in_bar=False,
+            fish_score=0.0,
+            track_h=ih,
+        )
 
     # 1. Detect catch bar via rightmost inner border strip (immune to fish & crank,
     #    and color-invariant: detects teal, green, red/orange warning, or white glow!)
@@ -577,7 +619,8 @@ def analyze_track(
 
     run = _longest_true_run(bar_rows, max_gap=4)
     min_bar_h = max(10, int(ih * 0.08))
-    if run is not None and (run[1] - run[0] + 1) >= min_bar_h:
+    max_bar_h = int(ih * 0.72)  # Reject bright snow/water filling the whole box
+    if run is not None and min_bar_h <= (run[1] - run[0] + 1) <= max_bar_h:
         bar_top, bar_bottom = run
         bar_height = bar_bottom - bar_top + 1
         bar_center: Optional[float] = (bar_top + bar_bottom) * 0.5
