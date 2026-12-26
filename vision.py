@@ -420,6 +420,51 @@ def _validate_track_interior(
     if cw < 10 or ch < 65:
         return None
 
+    # Auto-trim any white border / bright snow bleed from all 4 sides of interior
+    # (prevents vertical closing from swallowing the top/bottom white border near snowmen!)
+    raw_in = frame[cy : cy + ch, cx : cx + cw]
+    raw_min = raw_in.min(axis=2)
+    raw_max = raw_in.max(axis=2)
+    raw_sat = raw_max.astype(np.int16) - raw_min.astype(np.int16)
+    is_white_bleed = (raw_min >= 120) & (raw_sat <= 40)
+
+    mid_x1, mid_x2 = cw // 4, max(cw // 4 + 2, (3 * cw) // 4)
+    row_white = is_white_bleed[:, mid_x1:mid_x2].mean(axis=1) >= 0.60
+    max_trim_y = int(ch * 0.18)
+    trim_top = 0
+    while trim_top < max_trim_y and row_white[trim_top]:
+        trim_top += 1
+    if trim_top > 0:
+        trim_top = min(max_trim_y, trim_top + 1)  # skip 1px anti-aliased transition row
+
+    trim_bot = 0
+    while trim_bot < max_trim_y and row_white[ch - 1 - trim_bot]:
+        trim_bot += 1
+    if trim_bot > 0:
+        trim_bot = min(max_trim_y, trim_bot + 1)
+
+    mid_y1, mid_y2 = ch // 5, max(ch // 5 + 2, (4 * ch) // 5)
+    col_white = is_white_bleed[mid_y1:mid_y2, :].mean(axis=0) >= 0.60
+    max_trim_x = int(cw * 0.22)
+    trim_left = 0
+    while trim_left < max_trim_x and col_white[trim_left]:
+        trim_left += 1
+    if trim_left > 0:
+        trim_left = min(max_trim_x, trim_left + 1)
+
+    trim_right = 0
+    while trim_right < max_trim_x and col_white[cw - 1 - trim_right]:
+        trim_right += 1
+    if trim_right > 0:
+        trim_right = min(max_trim_x, trim_right + 1)
+
+    cx += trim_left
+    cy += trim_top
+    cw -= trim_left + trim_right
+    ch -= trim_top + trim_bot
+    if cw < 10 or ch < 65:
+        return None
+
     interior = frame[cy : cy + ch, cx : cx + cw]
     ib = interior[:, :, 0].astype(np.int16)
     ig = interior[:, :, 1].astype(np.int16)
@@ -627,12 +672,13 @@ def analyze_track(
     else:
         bar_top, bar_bottom, bar_height, bar_center = None, None, 0, None
 
-    # 2. Sample clean dark_bg and smooth linear bar_bg gradient from clean right-inner columns.
-    #    Using columns [0.78..0.87] avoids wide fish (which reach ~0.76), and fitting a clean
-    #    vertical linear trend across bar rows cancels the catch bar's vertical brightness
-    #    gradient WITHOUT ever letting a fish on row r contaminate row r's own background!
-    ref_x1 = max(1, int(iw * 0.77))
-    ref_x2 = max(ref_x1 + 2, min(iw - 1, int(iw * 0.88)))
+    # 2. Sample clean dark_bg and build a 2D separable background model for the catch bar:
+    #    - Inside [0.25..0.78], the catch bar interior is free of left/right bright borders.
+    #    - Taking the vertical median DOWN each column across the catch bar rows automatically
+    #      captures any horizontal bevel/shading (immune to a ~12px fish in a ~60px bar).
+    #    - Adding the clean vertical linear brightness trend cancels top-to-bottom shading too!
+    ref_x1 = max(2, int(iw * 0.28))
+    ref_x2 = min(iw - 2, max(ref_x1 + 3, int(iw * 0.76)))
 
     dark_mask_rows = np.ones(ih, dtype=bool)
     if bar_top is not None and bar_bottom is not None:
@@ -643,43 +689,16 @@ def analyze_track(
     else:
         dark_bg = np.array([40.0, 30.0, 22.0], dtype=np.float32)
 
-    # Smooth linear vertical gradient model for catch bar interior (immune to fish contamination)
-    bar_bg_rows = np.broadcast_to(
-        np.array([115.0, 122.0, 76.0], dtype=np.float32), (ih, 3)
-    ).copy()
-    if bar_top is not None and bar_bottom is not None and bar_height >= 12:
-        inner_y1 = min(ih - 1, bar_top + 3)
-        inner_y2 = max(inner_y1 + 1, bar_bottom - 2)
-        inner_rows = track_f[inner_y1:inner_y2, ref_x1:ref_x2, :]
-        n_bar = inner_rows.shape[0]
-        if n_bar >= 8:
-            q = max(2, n_bar // 4)
-            top_med = np.median(inner_rows[:q].reshape(-1, 3), axis=0)
-            bot_med = np.median(inner_rows[-q:].reshape(-1, 3), axis=0)
-            y_top_c = inner_y1 + (q - 1) * 0.5
-            y_bot_c = inner_y2 - 1 - (q - 1) * 0.5
-            t = np.clip(
-                (np.arange(ih, dtype=np.float32) - y_top_c) / max(1.0, float(y_bot_c - y_top_c)),
-                0.0,
-                1.0,
-            )
-            bar_bg_rows = (top_med[None, :] * (1.0 - t[:, None]) + bot_med[None, :] * t[:, None]).astype(np.float32)
-        else:
-            med = np.median(inner_rows.reshape(-1, 3), axis=0).astype(np.float32)
-            bar_bg_rows[:] = med
-
     # 3. Vectorized row-by-row background-subtracted anomaly score to locate ANY fish color
-    #    (rainbow, yellow, pink, green+red, cyan, dark green, etc.) both outside & inside bar.
+    #    (rainbow, yellow, pink, green+red, dark green, cyan, etc.) both outside & inside bar.
     crank_y1 = int(ih * 0.74)
     crank_y2 = int(ih * 0.96)
-    full_x1 = max(2, int(iw * 0.18))
+    full_x1 = max(2, int(iw * 0.25))
     safe_x1 = max(full_x1, int(iw * 0.56))
-    scan_x2 = min(iw - 2, max(safe_x1 + 3, int(iw * 0.82)))
+    scan_x2 = min(iw - 2, max(safe_x1 + 3, int(iw * 0.78)))
 
     # Distinguish the REAL white/gold spinning crank arm entering into the track
     # from the crank hub kissing x=0..2 or the teal catch-bar border (R <= 149):
-    # - Sample columns [0.08..0.24] just inside the left wall
-    # - Real intruding crank arm has R >= 175 and G >= 165
     cx1 = max(2, int(iw * 0.08))
     cx2 = min(iw - 2, max(cx1 + 2, int(iw * 0.24)))
     left_patch = track_f[:, cx1:cx2, :]
@@ -691,7 +710,7 @@ def analyze_track(
     crank_hit_idx = np.where(crank_row_hits)[0]
 
     row_scores = np.zeros(ih, dtype=np.float32)
-    row_thresh = np.full(ih, 30.0, dtype=np.float32)
+    row_thresh = np.full(ih, 32.0, dtype=np.float32)
 
     scan_patch = track_f[:, full_x1:scan_x2]  # (ih, W_scan, 3)
     w_scan = scan_patch.shape[1]
@@ -700,21 +719,50 @@ def analyze_track(
         seam_rows = np.zeros(ih, dtype=bool)
         if bar_top is not None and bar_bottom is not None:
             in_bar_mask[min(ih, bar_top + 2) : max(0, bar_bottom - 1)] = True
-            # Exact 2px horizontal border lines of the catch bar
             seam_rows[max(0, bar_top - 1) : min(ih, bar_top + 2)] = True
             seam_rows[max(0, bar_bottom - 1) : min(ih, bar_bottom + 2)] = True
 
-        refs = np.where(in_bar_mask[:, None], bar_bg_rows, dark_bg[None, :])  # (ih, 3)
-        # On the 2px horizontal catch-bar border seam, compare against the row's own border
-        # color (right-inner strip) so an empty border scores ~0 while a fish crossing the
-        # border still stands out cleanly with ZERO blind spot!
+        # Build full (ih, W_scan, 3) reference tensor:
+        # - Outside bar: dark_bg
+        # - Inside bar: 2D separable (column median + vertical linear trend)
+        ref_2d = np.broadcast_to(dark_bg[None, None, :], (ih, w_scan, 3)).copy()
+        if bar_top is not None and bar_bottom is not None and bar_height >= 10:
+            inner_y1 = min(ih - 1, bar_top + 2)
+            inner_y2 = max(inner_y1 + 1, bar_bottom - 1)
+            bar_slice = scan_patch[inner_y1:inner_y2]  # (n_bar, W_scan, 3)
+            col_bg = np.median(bar_slice, axis=0).astype(np.float32)  # (W_scan, 3)
+
+            # Estimate subtle top-to-bottom brightness delta without fish contamination
+            n_bar = bar_slice.shape[0]
+            if n_bar >= 8:
+                row_deltas = np.median(bar_slice - col_bg[None, :, :], axis=1)  # (n_bar, 3)
+                q = max(2, n_bar // 4)
+                top_d = np.median(row_deltas[:q], axis=0)
+                bot_d = np.median(row_deltas[-q:], axis=0)
+                y_top_c = inner_y1 + (q - 1) * 0.5
+                y_bot_c = inner_y2 - 1 - (q - 1) * 0.5
+                t = np.clip(
+                    (np.arange(ih, dtype=np.float32) - y_top_c)
+                    / max(1.0, float(y_bot_c - y_top_c)),
+                    0.0,
+                    1.0,
+                )
+                vert_d = top_d[None, :] * (1.0 - t[:, None]) + bot_d[None, :] * t[:, None]
+                bar_2d = col_bg[None, :, :] + vert_d[:, None, :]
+            else:
+                bar_2d = np.broadcast_to(col_bg[None, :, :], (ih, w_scan, 3))
+
+            ref_2d[in_bar_mask] = bar_2d[in_bar_mask]
+
+        # On exact 2px catch-bar border seams, compare against each seam row's median
+        # across the scan width (empty border pixels match the border -> ~0, fish -> huge!)
         if seam_rows.any():
-            seam_ref = np.median(track_f[seam_rows, ref_x1:ref_x2, :], axis=1).astype(np.float32)
-            refs[seam_rows] = seam_ref
+            seam_med = np.median(scan_patch[seam_rows], axis=1).astype(np.float32)  # (n_seam, 3)
+            ref_2d[seam_rows] = seam_med[:, None, :]
 
-        dists = np.linalg.norm(scan_patch - refs[:, None, :], axis=2)  # (ih, W_scan)
+        dists = np.linalg.norm(scan_patch - ref_2d, axis=2)  # (ih, W_scan)
 
-        # Mask ONLY the narrow vertical band around actual intruding crank rows (never the whole bottom!)
+        # Mask ONLY the narrow vertical band around actual intruding crank rows
         if crank_hit_idx.size > 0 and safe_x1 > full_x1:
             mask_cols = min(w_scan, safe_x1 - full_x1)
             c_pad = max(10, int(ih * 0.055))
@@ -733,7 +781,7 @@ def analyze_track(
         scores[0] = 0.0
         scores[ih - 1] = 0.0
         row_scores = scores.astype(np.float32)
-        row_thresh = np.where(in_bar_mask | seam_rows, 28.0, 32.0).astype(np.float32)
+        row_thresh = np.where(in_bar_mask | seam_rows, 26.0, 32.0).astype(np.float32)
 
     # Group contiguous candidate blobs above threshold
     active = row_scores > row_thresh
